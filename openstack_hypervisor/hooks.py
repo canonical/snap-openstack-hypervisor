@@ -145,10 +145,13 @@ SECRET_XML = string.Template("""
 <secret ephemeral='no' private='no'>
    <uuid>$uuid</uuid>
    <usage type='ceph'>
-     <name>client.cinder-ceph secret</name>
+     <name>$usage</name>
    </usage>
 </secret>
 """)
+
+LEGACY_SECRET_USAGE = "client.cinder-ceph secret"
+CEPH_ACCESS_USAGE_PREFIX = "ceph-access."
 
 # As defined in the snap/snapcraft.yaml
 MONITORING_SERVICES = [
@@ -156,6 +159,10 @@ MONITORING_SERVICES = [
 ]
 
 MASAKARI_SERVICES = ["masakari-instancemonitor", "pre-evacuation-setup"]
+
+
+class CephSecretError(Exception):
+    """A libvirt ceph secret this host needs could not be configured."""
 
 
 def _generate_secret(length: int = DEFAULT_SECRET_LENGTH) -> str:
@@ -2257,10 +2264,12 @@ def _is_hw_virt_supported() -> bool:
         return False
 
 
-def _set_secret(conn, secret_uuid: str, secret_value: str) -> None:
+def _set_secret(
+    conn, secret_uuid: str, secret_value: str, usage: str = LEGACY_SECRET_USAGE
+) -> None:
     """Set the ceph access secret in libvirt."""
     logging.info(f"Setting secret {secret_uuid}")
-    new_secret = conn.secretDefineXML(SECRET_XML.substitute(uuid=secret_uuid))
+    new_secret = conn.secretDefineXML(SECRET_XML.substitute(uuid=secret_uuid, usage=usage))
     # nova assumes the secret is raw and always encodes it *1, so decode it
     # before storing it.
     # *1 https://opendev.org/openstack/nova/src/branch/stable/2023.1/nova/
@@ -2275,52 +2284,152 @@ def _get_libvirt():
     return libvirt
 
 
-def _ensure_secret(secret_uuid: str, secret_value: str) -> None:
-    """Ensure libvirt has the ceph access secret with the correct value."""
+def _secret_value(libvirt, secretobj) -> bytes | None:
+    """Return a secret's stored value, or None if it has none."""
+    try:
+        return secretobj.value()
+    except libvirt.libvirtError as e:
+        if e.get_error_code() == libvirt.VIR_ERR_NO_SECRET:
+            return None
+        raise
+
+
+def _ceph_secret_by_usage(libvirt, conn, usage: str):
+    """Return the ceph secret with this usage name, or None."""
+    for secret in conn.listAllSecrets():
+        if secret.usageType() == libvirt.VIR_SECRET_USAGE_TYPE_CEPH and secret.usageID() == usage:
+            return secret
+    return None
+
+
+def _replace_secret(libvirt, conn, old, secret_uuid: str, secret_value: str, usage: str) -> None:
+    """Replace a secret whose definition changes, restoring it if that fails.
+
+    libvirt allows one secret per usage name, so the old one is undefined
+    before the new one is defined. If defining or setting the new one fails,
+    the old definition and values are put back and the error is raise.
+    """
+    old_uuid = old.UUIDString()
+    old_xml = old.XMLDesc(0)
+    old_value = _secret_value(libvirt, old)
+    logging.info(f"Replacing secret {old_uuid} with {secret_uuid} ({usage})")
+    old.undefine()
+    try:
+        _set_secret(conn, secret_uuid, secret_value, usage)
+    except libvirt.libvirtError:
+        logging.error(f"Failed to define secret {secret_uuid}, restoring {old_uuid}")
+        if secret_uuid in conn.listSecrets():
+            conn.secretLookupByUUIDString(secret_uuid).undefine()
+        restored = conn.secretDefineXML(old_xml)
+        if old_value is not None:
+            restored.setValue(old_value)
+        raise
+
+
+def _ensure_secret(secret_uuid: str, secret_value: str, usage: str = LEGACY_SECRET_USAGE) -> None:
+    """Ensure libvirt has the ceph access secret with the correct value.
+
+    An existing secret is updated in place. A definition change (a new
+    uuid for the same usage, or a new usage for the same uuid) goes through
+    _replace_secret, which keeps the old secret if the change fails.
+    """
     libvirt = _get_libvirt()
     conn = libvirt.open("qemu:///system")
-    # Check if secret exists
+    # Secret is stored decoded, see _set_secret
+    desired_value = base64.b64decode(secret_value)
     if secret_uuid in conn.listSecrets():
         logging.info(f"Found secret {secret_uuid}")
-        # check secret matches
         secretobj = conn.secretLookupByUUIDString(secret_uuid)
-        try:
-            secret = secretobj.value()
-        except libvirt.libvirtError as e:
-            if e.get_error_code() == libvirt.VIR_ERR_NO_SECRET:
-                logging.info(f"Secret {secret_uuid} has no value.")
-                secret = None
-            else:
-                raise
-        # secret is stored in its decoded form, thus we must decode secret_value before compare
-        if secret == base64.b64decode(secret_value):
+        if secretobj.usageID() != usage:
+            _replace_secret(libvirt, conn, secretobj, secret_uuid, secret_value, usage)
+        elif _secret_value(libvirt, secretobj) == desired_value:
             logging.info(f"Secret {secret_uuid} has desired value.")
         else:
-            logging.info(f"Secret {secret_uuid} has wrong value, replacing.")
-            secretobj.undefine()
-            _set_secret(conn, secret_uuid, secret_value)
+            logging.info(f"Secret {secret_uuid} has wrong value, updating in place.")
+            secretobj.setValue(desired_value)
+        return
+    old = _ceph_secret_by_usage(libvirt, conn, usage)
+    if old is not None:
+        # Same backend, new uuid (re-created)
+        _replace_secret(libvirt, conn, old, secret_uuid, secret_value, usage)
     else:
         logging.info(f"Secret {secret_uuid} not found, creating.")
-        _set_secret(conn, secret_uuid, secret_value)
+        _set_secret(conn, secret_uuid, secret_value, usage)
+
+
+def _desired_ceph_secrets(snap: Snap) -> dict[str, tuple[str, str]]:
+    """Libvirt secrets this host should have: {uuid: (key, usage)}."""
+    secrets: dict[str, tuple[str, str]] = {}
+    compute = snap.config.get_options("compute").as_dict().get("compute") or {}
+    if all(k in compute for k in ("rbd-secret-uuid", "rbd-key")):
+        secrets[compute["rbd-secret-uuid"]] = (
+            compute["rbd-key"],
+            LEGACY_SECRET_USAGE,
+        )
+    try:
+        backends = snap.config.get_options("ceph-access").as_dict().get("ceph-access") or {}
+    except UnknownConfigKey:  # charm without multi-backend support
+        backends = {}
+    for app, creds in backends.items():
+        if creds and creds.get("uuid") and creds.get("key"):
+            secrets[creds["uuid"]] = (creds["key"], f"{CEPH_ACCESS_USAGE_PREFIX}{app}")
+    return secrets
+
+
+def _prune_ceph_secrets(desired: dict[str, tuple[str, str]]) -> None:
+    """Undefine per-backend secrets whose backend is gone.
+
+    A secret is kept if its uuid or its usage is still desired, so a secret
+    restored after a failed replacement is not removed.
+    """
+    libvirt = _get_libvirt()
+    keep_usages = {usage for _, usage in desired.values()}
+    conn = libvirt.open("qemu:///system")
+    for secret in conn.listAllSecrets():
+        if secret.usageType() != libvirt.VIR_SECRET_USAGE_TYPE_CEPH:
+            continue
+        usage = secret.usageID() or ""
+        if not usage.startswith(CEPH_ACCESS_USAGE_PREFIX):
+            continue
+        if secret.UUIDString() in desired or usage in keep_usages:
+            continue
+        logging.info(f"Removing secret {secret.UUIDString()} ({usage})")
+        try:
+            secret.undefine()
+        except libvirt.libvirtError:
+            logging.warning(f"Failed to remove secret {secret.UUIDString()}", exc_info=True)
 
 
 def _configure_ceph(snap) -> None:
-    """Configure ceph client.
+    """Define one libvirt secret per backend and remove stale ones.
 
-    :param snap: the snap reference
-    :type snap: Snap
-    :return: None
+    Every backend is attempted. If any secret this host needs could not
+    be configured, CephSecretError is raised at the end. Removing stale
+    secrets only happens once every needed secret is set, and is best effort:
+    it is retried on the next configure, and never blocks the rest of the hook.
     """
     logging.info("Configuring ceph access")
-    context = (
-        snap.config.get_options(
-            "compute",
+    libvirt = _get_libvirt()
+    desired = _desired_ceph_secrets(snap)
+    failed = []
+    for secret_uuid, (key, usage) in desired.items():
+        try:
+            _ensure_secret(secret_uuid, key, usage)
+        except (libvirt.libvirtError, ValueError):
+            logging.exception(f"Failed to configure libvirt secret {secret_uuid} ({usage})")
+            failed.append(f"{secret_uuid} ({usage})")
+    if failed:
+        # Leave stale secrets alone: the hook failed, snapd keeps the previous
+        # settings, and those might need these secrets. The next successful
+        # configure prunes them
+        raise CephSecretError(f"Failed to configure libvirt secrets: {', '.join(failed)}")
+    try:
+        _prune_ceph_secrets(desired)
+    except libvirt.libvirtError:
+        logging.warning(
+            "Could not remove stale ceph secrets, retrying on the next configure",
+            exc_info=True,
         )
-        .as_dict()
-        .get("compute")
-    )
-    if all(k in context for k in ("rbd-key", "rbd-secret-uuid")):
-        _ensure_secret(context["rbd-secret-uuid"], context["rbd-key"])
 
 
 def _configure_networking(snap: Snap, ovs_cli: OVSCli, context: dict) -> None:
@@ -2756,11 +2865,18 @@ def configure(snap: Snap) -> None:
             logging.warning(f"Suppressing timeout, expected during a refresh of the snap: {e}")
     _configure_kvm(snap)
     _configure_monitoring_services(snap)
-    _configure_ceph(snap)
+    # A ceph failure must fail the hook, but not before the rest is configured
+    ceph_error: CephSecretError | None = None
+    try:
+        _configure_ceph(snap)
+    except CephSecretError as e:
+        ceph_error = e
     _configure_masakari_services(snap)
     _configure_sriov_agent_service(
         snap, bool(context.get("network", {}).get("sriov_nic_physical_device_mappings"))
     )
+    if ceph_error is not None:
+        raise ceph_error
 
 
 def _get_configure_context(snap: Snap) -> dict:
