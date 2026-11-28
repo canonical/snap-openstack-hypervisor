@@ -2301,3 +2301,30 @@ class TestProviderBridgeOwnership:
         ovs.add_bridge.assert_not_called()
         hooks._delete_ips_from_interface.assert_not_called()
         hooks._ensure_single_nic_on_bridge.assert_not_called()
+
+    @pytest.mark.parametrize("address", [hooks.IPVANYNETWORK_UNSET, "", "192.0.2.1/24"])
+    def test_default_bridge_requires_networking_intent(self, mocker, address):
+        """Skip an unconfigured host and retain the legacy local address fallback."""
+        assert "network.external-bridge" not in hooks.DEFAULT_CONFIG
+        snap = mocker.Mock()
+        snap.config.get.side_effect = {
+            "network.ovn-sb-connection": "tcp:192.0.2.1:6642",
+            "network.physnet-name": "physnet1",
+            "network.external-bridge-address": address,
+        }.get
+        ovs = mocker.Mock()
+        ovs.list_bridges.return_value = []
+        mocker.patch.object(hooks, "_wait_for_interface")
+        mocker.patch.object(hooks, "_add_ip_to_interface")
+        mocker.patch.object(hooks, "_add_iptable_postrouting_rule")
+
+        hooks._configure_ovn_external_networking(snap, ovs, {})
+
+        if address in ("", hooks.IPVANYNETWORK_UNSET):
+            assert ovs.mock_calls == []
+        else:
+            assert ovs.add_bridge.call_args.args[0] == "br-ex"
+            hooks._add_ip_to_interface.assert_called_once_with("br-ex", address)
+            ovs.set.assert_any_call(
+                "open", ".", "external_ids", {"ovn-cms-options": "enable-chassis-as-gw"}
+            )

@@ -189,7 +189,7 @@ and OVN:
 
 * `network.dns-servers` External DNS servers to use for forwarding DNS requests
 
-* `network.external-bridge` (`br-ex`)  Name of OVS external network bridge (Deprecated)
+* `network.external-bridge` Name of OVS external network bridge (Deprecated). An explicit address or NIC still selects `br-ex` when this setting is unset.
 * `network.physnet-name` (`physnet1`) Neutron label for physical network (Deprecated)
 * `network.bridge-mapping` Mapping of bridge to physnet to iface, format:
   `<bridge>:<physnet>[:<interface>] <bridge2>:<physnet2>[:<interface2>]`.
