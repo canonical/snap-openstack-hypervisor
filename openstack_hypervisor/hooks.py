@@ -568,7 +568,6 @@ DEFAULT_CONFIG = {
     # Neutron
     # These 2 options are deprecated, kept as a compatibility layer
     "network.physnet-name": "physnet1",
-    "network.external-bridge": "br-ex",
     "network.external-bridge-address": IPVANYNETWORK_UNSET,
     "network.bridge-mapping": UNSET,
     "network.dns-servers": "8.8.8.8",
@@ -1963,10 +1962,17 @@ def _configure_ovn_external_networking(  # noqa: C901
 
     config = _config_get(snap)
 
+    external_bridge_address = config("network.external-bridge-address") or IPVANYNETWORK_UNSET
+    external_bridge = config("network.external-bridge")
+    external_nic = config("network.external-nic")
+    if not external_bridge and (external_nic or external_bridge_address != IPVANYNETWORK_UNSET):
+        # Older deployments declare local intent with just an address or NIC.
+        external_bridge = "br-ex"
+
     mappings = resolve_bridge_mappings(
-        config("network.external-bridge"),
+        external_bridge,
         config("network.physnet-name"),
-        config("network.external-nic"),
+        external_nic,
         config("network.bridge-mapping"),
     )
 
@@ -1974,7 +1980,6 @@ def _configure_ovn_external_networking(  # noqa: C901
         logging.info("OVN external networking not configured, skipping.")
         return
 
-    external_bridge_address = snap.config.get("network.external-bridge-address")
     existing_bridges = ovs_cli.list_bridges()
     adopted_bridges = {mapping.bridge for mapping in mappings if mapping.require_existing_bridge}
     if missing := adopted_bridges - set(existing_bridges):
