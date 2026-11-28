@@ -2204,3 +2204,100 @@ class TestMigrateLibvirtState:
 
         dest = snap.paths.common / "var/lib/libvirt"
         assert (dest / "nvram").is_dir()
+
+
+class TestProviderBridgeOwnership:
+    """Cover provider bridge reconciliation when the hypervisor owns OVS."""
+
+    def test_active_remap_leaves_the_datapath_untouched(self, mocker):
+        """Retain the mapping and uplink when the request tries to move a physnet."""
+        config = mocker.Mock()
+        config.config.get.side_effect = {
+            "network.ovn-sb-connection": "tcp:192.0.2.1:6642",
+            "network.bridge-mapping": "br-data:physnet1:wrong-uplink",
+            "network.external-bridge-address": hooks.IPVANYNETWORK_UNSET,
+        }.get
+        ovs = mocker.Mock()
+        ovs.list_bridges.return_value = ["br-ex", "br-data"]
+        ovs.get_bridge_physnet_map.return_value = {"br-ex": "physnet1"}
+        ovs.list_bridge_interfaces.return_value = ["working-uplink"]
+        mocker.patch.object(hooks, "_wait_for_interface")
+        mocker.patch.object(hooks, "_delete_iptable_postrouting_rule")
+        mocker.patch.object(hooks, "_delete_ips_from_interface")
+        mocker.patch.object(hooks, "_ensure_single_nic_on_bridge")
+        mocker.patch.object(hooks, "_ensure_link_up")
+
+        hooks._configure_ovn_external_networking(config, ovs, {})
+
+        ovs.del_port.assert_not_called()
+        ovs.del_bridge.assert_not_called()
+        ovs.add_bridge.assert_not_called()
+        ovs.set.assert_not_called()
+        hooks._delete_iptable_postrouting_rule.assert_not_called()
+
+    @pytest.mark.parametrize("bridge_exists", [True, False])
+    def test_explicit_adoption_keeps_the_operator_bridge(self, mocker, bridge_exists):
+        """Require the declared bridge and retain its ports and IP addresses."""
+        snap = mocker.Mock()
+        snap.config.get.side_effect = {
+            "network.ovn-sb-connection": "tcp:192.0.2.1:6642",
+            "network.bridge-mapping": "br-data:physnet1::existing",
+            "network.external-bridge-address": hooks.IPVANYNETWORK_UNSET,
+        }.get
+        ovs = mocker.Mock()
+        ovs.list_bridges.return_value = ["br-data"] if bridge_exists else []
+        ovs.get_bridge_physnet_map.return_value = {}
+        mocker.patch.object(hooks, "_wait_for_interface")
+        mocker.patch.object(hooks, "_delete_iptable_postrouting_rule")
+        mocker.patch.object(hooks, "_delete_ips_from_interface")
+        mocker.patch.object(hooks, "_del_external_nics_from_bridge")
+
+        expected = nullcontext() if bridge_exists else pytest.raises(ValueError, match="br-data")
+        with expected:
+            hooks._configure_ovn_external_networking(snap, ovs, {})
+
+        ovs.add_bridge.assert_not_called()
+        ovs.del_bridge.assert_not_called()
+        hooks._delete_ips_from_interface.assert_not_called()
+        hooks._del_external_nics_from_bridge.assert_not_called()
+        if bridge_exists:
+            ovs.set.assert_any_call(
+                "open", ".", "external_ids", {"ovn-bridge-mappings": "physnet1:br-data"}
+            )
+            ovs.set.assert_any_call(
+                "open", ".", "external_ids", {"ovn-cms-options": "enable-chassis-as-gw"}
+            )
+        else:
+            ovs.set.assert_not_called()
+
+    @pytest.mark.parametrize("missing_port", [False, True])
+    def test_adoption_checks_declared_ovs_uplinks(self, mocker, missing_port):
+        snap = mocker.Mock()
+        snap.config.get.side_effect = {
+            "network.ovn-sb-connection": "tcp:192.0.2.1:6642",
+            "network.bridge-mapping": "br-data:physnet1:bond1,enp9s0:existing",
+            "network.external-bridge-address": hooks.IPVANYNETWORK_UNSET,
+        }.get
+        ovs = mocker.Mock()
+        ovs.list_bridges.return_value = ["br-data"]
+        ovs.get_bridge_physnet_map.return_value = {}
+        ovs.list_bridge_interfaces.return_value = (
+            ["bond1"] if missing_port else ["bond1", "enp9s0"]
+        )
+        mocker.patch.object(hooks, "_wait_for_interface")
+        mocker.patch.object(hooks, "_delete_iptable_postrouting_rule")
+        mocker.patch.object(hooks, "_delete_ips_from_interface")
+        mocker.patch.object(hooks, "_ensure_single_nic_on_bridge")
+
+        if missing_port:
+            with pytest.raises(ValueError, match="br-data.*enp9s0"):
+                hooks._configure_ovn_external_networking(snap, ovs, {})
+            ovs.set.assert_not_called()
+        else:
+            hooks._configure_ovn_external_networking(snap, ovs, {})
+            ovs.set.assert_any_call(
+                "open", ".", "external_ids", {"ovn-bridge-mappings": "physnet1:br-data"}
+            )
+        ovs.add_bridge.assert_not_called()
+        hooks._delete_ips_from_interface.assert_not_called()
+        hooks._ensure_single_nic_on_bridge.assert_not_called()
