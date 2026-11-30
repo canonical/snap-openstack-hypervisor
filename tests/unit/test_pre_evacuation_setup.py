@@ -36,15 +36,12 @@ class FakeClock:
 def svc(tmp_path, monkeypatch):
     """Load the pre-evacuation-setup-service script as a module, with SNAP_DATA in tmp_path."""
     monkeypatch.setenv("SNAP_DATA", str(tmp_path))
-    # Do not write bytecode next to the script: bin/ is packaged into the snap.
     monkeypatch.setattr(sys, "dont_write_bytecode", True)
     loader = importlib.machinery.SourceFileLoader("pre_evacuation_setup_service", str(SCRIPT))
     spec = importlib.util.spec_from_loader(loader.name, loader)
     module = importlib.util.module_from_spec(spec)
     loader.exec_module(module)
 
-    # Virtual time: sleeping advances the clock instantly, so retry and wait loops
-    # run in microseconds and their durations can be asserted.
     clock = FakeClock()
     monkeypatch.setattr(module.time, "monotonic", clock.monotonic)
     monkeypatch.setattr(module.time, "sleep", clock.sleep)
@@ -99,6 +96,10 @@ class TestProtocol:
     def test_nic_up_is_a_valid_status(self, svc):
         message = svc.NetworkStatusMessage.model_validate(_message("nic-up"))
         assert message.status == "nic-up"
+
+    def test_query_is_a_valid_status(self, svc):
+        message = svc.NetworkStatusMessage.model_validate(_message("query"))
+        assert message.status == "query"
 
     def test_unknown_status_is_rejected(self, svc):
         with pytest.raises(ValueError):
@@ -160,7 +161,6 @@ class TestNicDown:
         snap = _fake_snap(monkeypatch, svc, {"nova-compute": _service(True)})
         svc.handle_network_status(_message("nic-down"))
         first = _state(svc)
-        # nova-compute came back (recovery or operator): the redelivery must fence again.
         snap.services.list.return_value = {"nova-compute": _service(True)}
 
         response = json.loads(svc.handle_network_status(_message("nic-down")))
@@ -180,7 +180,6 @@ class TestNicDown:
 
         svc.handle_network_status(_message("nic-down"))
 
-        # nova-compute never came back: recovery still owes the restart.
         assert _state(svc)["nova_compute_stopped"] is True
 
     def test_redelivery_cancels_a_pending_recovery(self, svc, monkeypatch):
@@ -221,9 +220,6 @@ class TestNicDown:
         response = json.loads(svc.handle_network_status(_message("nic-down")))
 
         assert response["status"] == "success"
-        # Fencing ran although the bookkeeping write failed: the record never
-        # landed, so the completion mark finds no record (a later nic-down will
-        # re-fence from scratch).
         assert self.stop.call_count == 1
         assert self.shutdown.call_count == 1
         assert len(saved) == 1
@@ -294,11 +290,12 @@ class TestNicUp:
 
 
 class TestRecoveryOnce:
-    def _run(self, svc, monkeypatch, state, maintenance, start=None):
+    def _run(self, svc, monkeypatch, state, maintenance, start=None, masakari=False):
         monkeypatch.setattr(svc, "host_in_maintenance", lambda snap, gen: maintenance)
+        monkeypatch.setattr(svc, "masakari_host_on_maintenance", lambda snap: masakari)
         monkeypatch.setattr(svc, "Snap", MagicMock())
         if start is not None:
-            monkeypatch.setattr(svc, "start_nova_compute_with_retries", start)
+            monkeypatch.setattr(svc, "start_nova_compute", start)
         return svc._recover_once(svc._outage_generation, state)
 
     def test_maintenance_defers_to_the_operator(self, svc, monkeypatch):
@@ -323,7 +320,7 @@ class TestRecoveryOnce:
         assert state["recovery_status"] == "waiting_maintenance_status"
 
     def test_successful_start_clears_the_state(self, svc, monkeypatch):
-        _plant(svc, nova_compute_stopped=True, recovery_requested=True)
+        _plant(svc, nova_compute_stopped=True, fencing_completed=True, recovery_requested=True)
         result = self._run(
             svc, monkeypatch, _state(svc), False, start=MagicMock(return_value=True)
         )
@@ -332,7 +329,13 @@ class TestRecoveryOnce:
         assert _state(svc) is None
 
     def test_failed_cycle_schedules_a_retry(self, svc, monkeypatch):
-        _plant(svc, nova_compute_stopped=True, recovery_requested=True, recovery_cycles=0)
+        _plant(
+            svc,
+            nova_compute_stopped=True,
+            fencing_completed=True,
+            recovery_requested=True,
+            recovery_cycles=0,
+        )
         result = self._run(
             svc, monkeypatch, _state(svc), False, start=MagicMock(return_value=False)
         )
@@ -347,6 +350,7 @@ class TestRecoveryOnce:
         _plant(
             svc,
             nova_compute_stopped=True,
+            fencing_completed=True,
             recovery_requested=True,
             recovery_cycles=svc.MAX_RECOVERY_CYCLES - 1,
         )
@@ -359,10 +363,68 @@ class TestRecoveryOnce:
         assert state["recovery_requested"] is False
         assert state["recovery_status"] == "failed"
 
+    def test_maintenance_set_between_retries_defers(self, svc, monkeypatch):
+        """Masakari starting an evacuation mid-recovery must stop the start attempts."""
+        start = MagicMock(return_value=False)
+        _plant(
+            svc,
+            nova_compute_stopped=True,
+            fencing_completed=True,
+            recovery_requested=True,
+        )
+
+        result = self._run(svc, monkeypatch, _state(svc), False, start=start, masakari=True)
+
+        assert result is False
+        assert start.call_count == 1  # no second attempt against a maintained host
+        state = _state(svc)
+        assert state["recovery_requested"] is False
+        assert state["recovery_status"] == "deferred_maintenance"
+
+    def test_maintenance_unknown_between_retries_keeps_pending(self, svc, monkeypatch):
+        """Masakari going silent mid-recovery keeps the node down and the request pending."""
+        start = MagicMock(return_value=False)
+        _plant(
+            svc,
+            nova_compute_stopped=True,
+            fencing_completed=True,
+            recovery_requested=True,
+        )
+
+        result = self._run(svc, monkeypatch, _state(svc), False, start=start, masakari=None)
+
+        assert result is False
+        assert start.call_count == 1
+        state = _state(svc)
+        assert state["recovery_requested"] is True
+        assert state["recovery_status"] == "waiting_maintenance_status"
+
+    def test_no_maintenance_recheck_before_the_first_attempt(self, svc, monkeypatch):
+        """The pre-cycle budgeted lookup covers attempt 1: no redundant single-shot call."""
+        calls = []
+        monkeypatch.setattr(
+            svc,
+            "masakari_host_on_maintenance",
+            lambda snap: calls.append(1) or False,
+        )
+        _plant(
+            svc,
+            nova_compute_stopped=True,
+            fencing_completed=True,
+            recovery_requested=True,
+        )
+
+        result = self._run(
+            svc, monkeypatch, _state(svc), False, start=MagicMock(return_value=True)
+        )
+
+        assert result is True
+        assert calls == []  # success on the first attempt: no between-attempt checks
+
     def test_cancellation_after_a_completed_start_undoes_it(self, svc, monkeypatch):
         stop = MagicMock()
         monkeypatch.setattr(svc, "stop_nova_compute", stop)
-        _plant(svc, nova_compute_stopped=True, recovery_requested=True)
+        _plant(svc, nova_compute_stopped=True, fencing_completed=True, recovery_requested=True)
 
         def start_then_new_outage(gen):
             svc._cancel_pending_recovery()  # a newer nic-down arrives during the start
@@ -373,6 +435,99 @@ class TestRecoveryOnce:
         assert result is False
         stop.assert_called_once()
         assert _state(svc) is not None
+
+    def test_incomplete_fencing_is_resolved_before_start(self, svc, monkeypatch):
+        """Nova-compute must not start until the interrupted fencing is completed."""
+        seen = {}
+        monkeypatch.setattr(svc, "shutdown_vms", lambda: seen.update(shutdown=True))
+        start = MagicMock(side_effect=lambda gen: seen.update(at_start=_state(svc)) or True)
+        _plant(
+            svc,
+            outage_generation=0,
+            nova_compute_stopped=True,
+            fencing_completed=False,
+            recovery_requested=True,
+        )
+
+        result = self._run(svc, monkeypatch, _state(svc), False, start=start)
+
+        assert result is True
+        assert seen["shutdown"] is True
+        assert seen["at_start"]["fencing_completed"] is True
+        assert _state(svc) is None
+
+    def test_fencing_failure_blocks_the_start(self, svc, monkeypatch):
+        def failing_shutdown():
+            raise RuntimeError("virsh is broken")
+
+        monkeypatch.setattr(svc, "shutdown_vms", failing_shutdown)
+        start = MagicMock()
+        _plant(
+            svc,
+            outage_generation=0,
+            nova_compute_stopped=True,
+            fencing_completed=False,
+            recovery_requested=True,
+        )
+
+        result = self._run(svc, monkeypatch, _state(svc), False, start=start)
+
+        assert result is False
+        start.assert_not_called()
+        state = _state(svc)
+        assert state["fencing_completed"] is False
+
+    def test_missing_fencing_flag_is_treated_as_incomplete(self, svc, monkeypatch):
+        calls = []
+        monkeypatch.setattr(svc, "shutdown_vms", lambda: calls.append("shutdown"))
+        start = MagicMock(side_effect=lambda gen: calls.append("start") or True)
+        _plant(svc, outage_generation=0, nova_compute_stopped=True, recovery_requested=True)
+
+        result = self._run(svc, monkeypatch, _state(svc), False, start=start)
+
+        assert result is True
+        assert calls == ["shutdown", "start"]
+
+    def test_fencing_completes_even_when_no_start_is_owed(self, svc, monkeypatch):
+        shutdown = MagicMock()
+        monkeypatch.setattr(svc, "shutdown_vms", shutdown)
+        start = MagicMock()
+        _plant(
+            svc,
+            outage_generation=0,
+            nova_compute_stopped=False,
+            fencing_completed=False,
+            recovery_requested=True,
+        )
+
+        result = self._run(svc, monkeypatch, _state(svc), False, start=start)
+
+        assert result is True
+        shutdown.assert_called_once()
+        start.assert_not_called()
+        assert _state(svc) is None
+
+    def test_cancellation_during_refence_keeps_record(self, svc, monkeypatch):
+        def shutdown_then_new_outage():
+            svc._cancel_pending_recovery()  # a nic-down arrives mid-shutdown
+
+        monkeypatch.setattr(svc, "shutdown_vms", shutdown_then_new_outage)
+        start = MagicMock()
+        _plant(
+            svc,
+            outage_generation=0,
+            nova_compute_stopped=True,
+            fencing_completed=False,
+            recovery_requested=True,
+        )
+
+        result = self._run(svc, monkeypatch, _state(svc), False, start=start)
+
+        assert result is False
+        start.assert_not_called()
+        state = _state(svc)
+        assert state is not None
+        assert state["fencing_completed"] is False
 
 
 class TestRecoveryWorkerAndSweeper:
@@ -448,10 +603,19 @@ class TestStartNovaCompute:
 
 class TestStartNovaComputeWithRetries:
     def test_retries_until_it_succeeds(self, svc, monkeypatch):
+        """Failed attempts re-check Masakari, then retry: success on the third attempt."""
         start = MagicMock(side_effect=[False, False, True])
-        monkeypatch.setattr(svc, "start_nova_compute", start)
+        _plant(
+            svc,
+            nova_compute_stopped=True,
+            fencing_completed=True,
+            recovery_requested=True,
+        )
+        result = TestRecoveryOnce()._run(
+            svc, monkeypatch, _state(svc), False, start=start, masakari=False
+        )
 
-        assert svc.start_nova_compute_with_retries(svc._outage_generation) is True
+        assert result is True
         assert start.call_count == 3
         assert svc.clock.elapsed == 2 * svc.NOVA_COMPUTE_START_RETRY_DELAY
 
@@ -557,6 +721,43 @@ class TestMasakariLookup:
         assert svc.masakari_host_on_maintenance(snap) is None
 
 
+class TestQuery:
+    def test_query_without_record_reports_nothing(self, svc):
+        response = json.loads(svc.handle_query())
+
+        assert response["status"] == "success"
+        assert response["evacuation_recorded"] is False
+
+    def test_query_reports_the_record(self, svc):
+        _plant(
+            svc,
+            nova_compute_stopped=True,
+            fencing_completed=True,
+            recovery_requested=True,
+            recovery_status="pending",
+        )
+
+        response = json.loads(svc.handle_query())
+
+        assert response["evacuation_recorded"] is True
+        assert response["recovery_requested"] is True
+        assert response["fencing_completed"] is True
+
+    def test_query_reflects_a_deferred_record(self, svc):
+        _plant(
+            svc,
+            nova_compute_stopped=True,
+            fencing_completed=True,
+            recovery_requested=False,
+            recovery_status="deferred_maintenance",
+        )
+
+        response = json.loads(svc.handle_query())
+
+        assert response["evacuation_recorded"] is True
+        assert response["recovery_requested"] is False
+
+
 class TestListenerResilience:
     def test_send_ignores_a_client_that_hung_up(self, svc):
         conn = MagicMock()
@@ -606,7 +807,7 @@ class TestRecoveryCancellation:
         svc.save_state({"nova_compute_stopped": True, "recovery_requested": True})
         start = MagicMock()
         lookup = MagicMock()
-        monkeypatch.setattr(svc, "start_nova_compute_with_retries", start)
+        monkeypatch.setattr(svc, "start_nova_compute", start)
         monkeypatch.setattr(svc, "host_in_maintenance", lookup)
         monkeypatch.setattr(svc, "Snap", MagicMock())
 
@@ -621,7 +822,7 @@ class TestRecoveryCancellation:
     def test_nic_down_during_masakari_lookup_cancels_recovery(self, svc, monkeypatch, _actions):
         svc.save_state({"nova_compute_stopped": True, "recovery_requested": True})
         start = MagicMock()
-        monkeypatch.setattr(svc, "start_nova_compute_with_retries", start)
+        monkeypatch.setattr(svc, "start_nova_compute", start)
         monkeypatch.setattr(svc, "Snap", MagicMock())
         entered = threading.Event()
         monkeypatch.setattr(
@@ -656,7 +857,7 @@ class TestRecoveryCancellation:
             threading.Event().wait(0.2)
             return True
 
-        monkeypatch.setattr(svc, "start_nova_compute_with_retries", slow_start)
+        monkeypatch.setattr(svc, "start_nova_compute", slow_start)
 
         def nic_down():
             entered.wait(5)
@@ -668,15 +869,15 @@ class TestRecoveryCancellation:
         svc._recover_once(0, svc.load_state())
         canceller.join(5)
 
-        # The recovery undid the start it had completed, in addition to the
-        # stop the nic-down itself performed.
         assert self.stop.call_count == 2
         assert svc.load_state() is not None
 
     def test_nic_up_after_cancelled_recovery_recovers_normally(self, svc, monkeypatch):
-        svc.save_state({"nova_compute_stopped": True, "recovery_requested": True})
+        svc.save_state(
+            {"nova_compute_stopped": True, "fencing_completed": True, "recovery_requested": True}
+        )
         start = MagicMock(return_value=True)
-        monkeypatch.setattr(svc, "start_nova_compute_with_retries", start)
+        monkeypatch.setattr(svc, "start_nova_compute", start)
         monkeypatch.setattr(svc, "host_in_maintenance", lambda snap, gen: False)
         monkeypatch.setattr(svc, "Snap", MagicMock())
         monkeypatch.setattr(svc.threading, "Thread", InlineThread)

@@ -92,6 +92,7 @@ class NetworkStatus(enum.Enum):
 
     NIC_DOWN = "nic-down"
     NIC_UP = "nic-up"
+    QUERY = "query"
 
 
 class NetworkStatusMessage(BaseModel):
@@ -277,25 +278,34 @@ def start_nova_compute(generation: int) -> bool:
     return False
 
 
-def start_nova_compute_with_retries(generation: int) -> bool:
-    """Start nova-compute, retrying a few times if it does not come up."""
-    for attempt in range(1, NOVA_COMPUTE_START_ATTEMPTS + 1):
-        if start_nova_compute(generation):
-            return True
+def _maintenance_now(snap: Snap) -> Optional[Union[bool, str]]:
+    """Ask Masakari once, without the retry budget, between start attempts.
+
+    Returns:
+        True or False from Masakari, or None when the answer could not be
+        obtained (the caller must not start nova-compute on None).
+    """
+    return _call_with_timeout(lambda: masakari_host_on_maintenance(snap), MASAKARI_ATTEMPT_TIMEOUT)
+
+
+def _defer_to_operator(generation: int) -> None:
+    """Record that the operator owns the node; recovery must not touch nova-compute."""
+    with _state_lock:
         if _outage_cancelled(generation):
-            logging.info("A newer nic-down arrived, abandoning recovery")
-            return False
-        if attempt < NOVA_COMPUTE_START_ATTEMPTS:
-            logging.warning(
-                "nova-compute start attempt %s/%s failed, retrying in %ss",
-                attempt,
-                NOVA_COMPUTE_START_ATTEMPTS,
-                NOVA_COMPUTE_START_RETRY_DELAY,
-            )
-            if _interruptible_sleep(NOVA_COMPUTE_START_RETRY_DELAY, generation):
-                logging.info("A newer nic-down arrived, abandoning recovery")
-                return False
-    return False
+            logging.info("A newer nic-down arrived, keeping the evacuation state")
+            return
+        current = load_state()
+        if current is not None and current.get("recovery_requested"):
+            current["recovery_requested"] = False
+            current["recovery_status"] = "deferred_maintenance"
+            try:
+                save_state(current)
+            except Exception as e:
+                logging.error(f"Failed to update state after maintenance check: {e}")
+    logging.info(
+        "Host requires operator handoff (Masakari maintenance or disabled Nova "
+        "compute service); leaving nova-compute untouched"
+    )
 
 
 def masakari_host_on_maintenance(snap: Snap) -> Optional[bool]:
@@ -433,22 +443,7 @@ def _recover_once(generation: int, state: Dict) -> bool:
         logging.info("Recovery cancelled by a newer nic-down, keeping the evacuation state")
         return False
     if maintenance is True:
-        with _state_lock:
-            if _outage_cancelled(generation):
-                logging.info("A newer nic-down arrived, keeping the evacuation state")
-                return False
-            current = load_state()
-            if current is not None and current.get("recovery_requested"):
-                current["recovery_requested"] = False
-                current["recovery_status"] = "deferred_maintenance"
-                try:
-                    save_state(current)
-                except Exception as e:
-                    logging.error(f"Failed to update state after maintenance check: {e}")
-        logging.info(
-            "Host requires operator handoff (Masakari maintenance or disabled Nova "
-            "compute service); leaving nova-compute untouched"
-        )
+        _defer_to_operator(generation)
         return False
     if maintenance == "unknown":
         logging.warning(
@@ -465,8 +460,68 @@ def _recover_once(generation: int, state: Dict) -> bool:
                     logging.error(f"Failed to update state after unknown status: {e}")
         return False
 
+    if not state.get("fencing_completed"):
+        logging.info("Fencing incomplete; completing shutdown of running VMs")
+        try:
+            shutdown_vms()
+        except Exception as e:
+            logging.error(f"Fencing still failing ({e}); keeping the evacuation state")
+            return False
+        with _state_lock:
+            if _outage_cancelled(generation):
+                logging.info("A newer nic-down arrived, keeping the evacuation state")
+                return False
+            current = load_state()
+            if current is not None and current.get("outage_generation") == generation:
+                current["fencing_completed"] = True
+                try:
+                    save_state(current)
+                except Exception as e:
+                    logging.error(f"Failed to mark fencing completed: {e}")
+
     if state.get("nova_compute_stopped"):
-        if not start_nova_compute_with_retries(generation):
+        snap = Snap()
+        started = False
+        for attempt in range(1, NOVA_COMPUTE_START_ATTEMPTS + 1):
+            if _outage_cancelled(generation):
+                logging.info("A newer nic-down arrived, abandoning recovery")
+                return False
+            if start_nova_compute(generation):
+                started = True
+                break
+            if attempt < NOVA_COMPUTE_START_ATTEMPTS:
+                logging.warning(
+                    "nova-compute start attempt %s/%s failed, retrying in %ss",
+                    attempt,
+                    NOVA_COMPUTE_START_ATTEMPTS,
+                    NOVA_COMPUTE_START_RETRY_DELAY,
+                )
+                if _interruptible_sleep(NOVA_COMPUTE_START_RETRY_DELAY, generation):
+                    logging.info("A newer nic-down arrived, abandoning recovery")
+                    return False
+                answer = _maintenance_now(snap)
+                if _outage_cancelled(generation):
+                    logging.info("A newer nic-down arrived, abandoning recovery")
+                    return False
+                if answer is True:
+                    _defer_to_operator(generation)
+                    return False
+                if answer is None:
+                    logging.warning(
+                        "Masakari status unknown before start attempt %s; keeping "
+                        "nova-compute down (fail-safe)",
+                        attempt + 1,
+                    )
+                    with _state_lock:
+                        current = load_state()
+                        if current is not None:
+                            current["recovery_status"] = "waiting_maintenance_status"
+                            try:
+                                save_state(current)
+                            except Exception as e:
+                                logging.error(f"Failed to update state after unknown status: {e}")
+                    return False
+        if not started:
             if _outage_cancelled(generation):
                 logging.info(
                     "Recovery cancelled by a newer nic-down, keeping the evacuation state"
@@ -533,14 +588,14 @@ def _recovery_worker() -> None:
             with _state_lock:
                 state = load_state()
                 if state is None or not state.get("recovery_requested"):
+                    # This cycle ended without completing the recovery: cancelled by a
+                    # newer nic-down, deferred to the operator, maintenance status
+                    # unknown, or the start attempts failed. The request stays pending
+                    # on disk; the sweeper re-launches a worker for the next cycle.
                     _recovery_running = False
                     return
                 generation = _outage_generation
             if not _recover_once(generation, state):
-                # This cycle ended without completing the recovery: cancelled by a
-                # newer nic-down, deferred to the operator, maintenance status
-                # unknown, or the start attempts failed. The request stays pending
-                # on disk; the sweeper re-launches a worker for the next cycle.
                 _recovery_running = False
                 return
     except Exception:
@@ -596,6 +651,24 @@ def _response(status: str, message: str) -> str:
     return json.dumps({"status": status, "message": message, "timestamp": time.time()})
 
 
+def handle_query() -> str:
+    """Report the fencing record so a sender can reconcile after its own write failure."""
+    with _state_lock:
+        state = load_state()
+    if state is None:
+        payload = _response("success", "No evacuation recorded")
+        return json.dumps({**json.loads(payload), "evacuation_recorded": False})
+    payload = {
+        "status": "success",
+        "message": "Evacuation record",
+        "timestamp": time.time(),
+        "evacuation_recorded": True,
+        "recovery_requested": bool(state.get("recovery_requested")),
+        "fencing_completed": bool(state.get("fencing_completed", False)),
+    }
+    return json.dumps(payload)
+
+
 def handle_nic_down() -> str:
     """Stop nova-compute and shut down the VMs, recording what was done."""
     with _state_lock:
@@ -618,6 +691,7 @@ def handle_nic_down() -> str:
             if nova_was_active:
                 state["nova_compute_stopped"] = True
             state["fencing_completed"] = False
+            # Record first: if we are interrupted half way, recovery still knows what to undo.
             try:
                 save_state(state)
             except Exception as e:
@@ -635,7 +709,6 @@ def handle_nic_down() -> str:
                 "recovery_cycles": 0,
                 "fencing_completed": False,
             }
-            # Record first: if we are interrupted half way, recovery still knows what to undo.
             try:
                 save_state(state)
             except Exception as e:
@@ -698,6 +771,8 @@ def handle_network_status(data: Dict) -> str:
         return handle_nic_down()
     if status == NetworkStatus.NIC_UP:
         return handle_nic_up()
+    if status == NetworkStatus.QUERY:
+        return handle_query()
 
     logging.warning(f"Received unknown network status: {status_value}")
     return _response("error", f"Unknown network status: {status_value}")
