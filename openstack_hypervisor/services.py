@@ -94,6 +94,7 @@ class NovaComputeService(OpenStackService):
     ]
     conf_dirs = [
         Path("etc/nova/nova.conf.d"),
+        Path("etc/nova/vendor-data"),
     ]
 
     executable = Path("usr/bin/nova-compute")

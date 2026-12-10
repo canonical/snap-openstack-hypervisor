@@ -34,7 +34,7 @@ from netifaces import AF_INET, gateways, ifaddresses
 from snaphelpers import Snap, SnapCtl
 from snaphelpers._conf import UnknownConfigKey
 
-from openstack_hypervisor import netplan, pci
+from openstack_hypervisor import netplan, pci, vendor_data
 from openstack_hypervisor.cli import pci_devices
 from openstack_hypervisor.cli.common import (
     EPAOrchestratorError,
@@ -69,6 +69,7 @@ COMMON_DIRS = [
     Path("etc/libvirt"),
     Path("etc/nova"),
     Path("etc/nova/nova.conf.d"),
+    Path("etc/nova/vendor-data"),
     Path("etc/neutron"),
     Path("etc/neutron/neutron.conf.d"),
     Path("etc/haproxy"),
@@ -112,6 +113,27 @@ LAYOUT_BASE = Path("/var/lib/openstack-hypervisor")
 
 SNAP_USER = "snap_daemon"
 SNAP_GROUP = "snap_daemon"
+
+# Nova dynamic vendor data.  The charm stages input.json and credential.json
+# here and only communicates the revision through a snap setting.  The snap
+# validates the staged files and renders the fragment consumed by nova-compute.
+VENDOR_DATA_DIR = Path("etc/nova/vendor-data")
+VENDOR_DATA_INPUT = VENDOR_DATA_DIR / "input.json"
+VENDOR_DATA_CREDENTIAL = VENDOR_DATA_DIR / "credential.json"
+VENDOR_DATA_FRAGMENT = VENDOR_DATA_DIR / "nova.conf"
+VENDOR_DATA_STATIC = VENDOR_DATA_DIR / "vendor_data.json"
+VENDOR_DATA_APPLIED = VENDOR_DATA_DIR / "applied-revision"
+VENDOR_DATA_APPLIED_DIGEST = VENDOR_DATA_DIR / "applied-digest"
+VENDOR_DATA_PENDING = VENDOR_DATA_DIR / "pending-revision"
+VENDOR_DATA_CA_FILE = Path("etc/ssl/certs/receive-ca-bundle.pem")
+VENDOR_DATA_REVISION_KEY = "vendor-data.revision"
+
+# Files whose change should restart nova-compute.  They are rendered
+# conditionally by _configure_vendor_data rather than through TEMPLATES.
+VENDOR_DATA_FILES = {
+    VENDOR_DATA_FRAGMENT: {"services": ["nova-compute"]},
+    VENDOR_DATA_STATIC: {"services": ["nova-compute"]},
+}
 
 
 class OwnedPath(Path):
@@ -561,6 +583,9 @@ DEFAULT_CONFIG = {
     "ca.bundle": UNSET,
     # Masakari
     "masakari.enable": False,
+    # Nova dynamic vendor data.  The charm stages the resolved configuration
+    # under $SNAP_COMMON and only communicates the revision to the snap.
+    "vendor-data.revision": UNSET,
     # Option to signal external switch restart is required
     "network.external-switch-restart": False,
 }
@@ -855,6 +880,9 @@ class RestartOnChange(object):
                     new_hash = hashlib.sha256(f.read()).hexdigest()
                     if new_hash != self.file_hash[file]:
                         restart_services.extend(self.files[file].get("services", []))
+            elif file in self.file_hash:
+                # A tracked file was removed: restart services that consumed it.
+                restart_services.extend(self.files[file].get("services", []))
 
         self.restarted_services = set(
             [service for service in restart_services if service not in self.exclude_services]
@@ -2704,6 +2732,252 @@ def _microovn_ovs_ready(snap: Snap) -> bool:
     return _ovs_socket_path(snap).exists()
 
 
+def _get_vendor_data_revision(snap: Snap) -> str | None:
+    """Return the requested vendor-data revision, if any."""
+    try:
+        revision = snap.config.get(VENDOR_DATA_REVISION_KEY)
+    except UnknownConfigKey:
+        return None
+    if not revision or revision == UNSET:
+        return None
+    return revision
+
+
+def _write_private_file(path: Path, contents: str) -> None:
+    """Atomically write a root-only file."""
+    tmp = path.with_name(path.name + ".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, PRIVATE_PERMS)
+    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        stream.write(contents)
+    tmp.replace(path)
+    path.chmod(PRIVATE_PERMS)
+
+
+def _clear_vendor_data(snap: Snap) -> None:
+    """Disable vendor data, forcing nova-compute to reload its config."""
+    base = snap.paths.common / VENDOR_DATA_DIR
+    (base / VENDOR_DATA_FRAGMENT.name).unlink(missing_ok=True)
+    (base / VENDOR_DATA_STATIC.name).unlink(missing_ok=True)
+    (base / VENDOR_DATA_APPLIED.name).unlink(missing_ok=True)
+    (base / VENDOR_DATA_APPLIED_DIGEST.name).unlink(missing_ok=True)
+    (base / VENDOR_DATA_PENDING.name).unlink(missing_ok=True)
+
+
+def _read_vendor_data_credential(
+    base: Path,
+) -> vendor_data.VendorDataCredential:
+    """Read the staged application credential."""
+    content = json.loads((base / VENDOR_DATA_CREDENTIAL.name).read_text(encoding="utf-8"))
+    return vendor_data.credential_from_dict(content)
+
+
+def _configure_vendor_data(snap: Snap, context: dict) -> str | None:
+    """Render the Nova vendor-data fragment from the staged configuration.
+
+    The charm is responsible for atomically staging input.json and, for
+    dynamic vendor data, credential.json.  This hook validates the staged
+    input again before writing any configuration.
+
+    :return: the revision that was rendered, or None if nothing was applied.
+    """
+    revision = _get_vendor_data_revision(snap)
+    base = snap.paths.common / VENDOR_DATA_DIR
+    base.mkdir(parents=True, exist_ok=True)
+    base.chmod(0o700)
+    if revision is None:
+        _clear_vendor_data(snap)
+        return None
+
+    try:
+        config = vendor_data.deserialize_vendor_data(
+            (base / VENDOR_DATA_INPUT.name).read_text(encoding="utf-8")
+        )
+    except (OSError, vendor_data.VendorDataError) as exc:
+        logging.error("Unable to read staged vendor data: %s", exc)
+        return None
+
+    if config["revision"] != revision:
+        logging.warning(
+            "Staged vendor-data revision %s does not match requested %s",
+            config["revision"],
+            revision,
+        )
+        return None
+
+    dynamic = config.get("dynamic")
+    static = config.get("static")
+    dynamic_enabled = dynamic is not None
+    static_enabled = static is not None
+
+    credential = None
+    ssl_certfile = ""
+    if dynamic_enabled:
+        try:
+            credential = _read_vendor_data_credential(base)
+        except (
+            OSError,
+            ValueError,
+            vendor_data.VendorDataError,
+        ) as exc:
+            logging.error("Unable to read staged vendor-data credential: %s", exc)
+            return None
+
+        expected = dynamic.get("ca_fingerprints") or []
+        ca_path = snap.paths.common / VENDOR_DATA_CA_FILE
+        bundle = ca_path.read_text(encoding="utf-8") if ca_path.exists() else ""
+        if not vendor_data.bundle_has_fingerprints(bundle, expected):
+            logging.warning(
+                "CA bundle does not match the expected vendor-data "
+                "fingerprints; keeping the previous configuration"
+            )
+            return None
+        if expected:
+            ssl_certfile = str(ca_path)
+
+    targets = ""
+    connect_timeout = 0
+    read_timeout = 0
+    failure_fatal = False
+    if dynamic:
+        targets = ",".join(f"{name}@{url}" for name, url in sorted(dynamic["targets"].items()))
+        connect_timeout = dynamic["connect_timeout"]
+        read_timeout = dynamic["read_timeout"]
+        failure_fatal = dynamic["failure_fatal"]
+
+    identity = context.get("identity", {})
+    region_name = identity.get("keystone_region_name") or identity.get("region_name") or ""
+    auth_url = identity.get("auth_url") or ""
+    if dynamic_enabled and not auth_url:
+        logging.error(
+            "Identity auth URL is unavailable; keeping the previous " "vendor-data configuration"
+        )
+        return None
+
+    enabled = dynamic_enabled or static_enabled
+    if dynamic_enabled:
+        providers = "StaticJSON, DynamicJSON"
+    elif static_enabled:
+        providers = "StaticJSON"
+    else:
+        providers = ""
+
+    render_context = {
+        "vendor_data": {
+            "enabled": enabled,
+            "dynamic_enabled": dynamic_enabled,
+            "static_enabled": static_enabled,
+            "providers": providers,
+            "dynamic_targets": targets,
+            "connect_timeout": connect_timeout,
+            "read_timeout": read_timeout,
+            "failure_fatal": failure_fatal,
+            "ssl_certfile": ssl_certfile,
+            "jsonfile_path": str(snap.paths.common / VENDOR_DATA_STATIC),
+            "auth_url": auth_url,
+            "application_credential_id": (credential.credential_id if credential else ""),
+            "application_credential_secret": (credential.credential_secret if credential else ""),
+            "region_name": region_name,
+        }
+    }
+
+    if not enabled:
+        # Disabled configuration: remove the fragment and static file so
+        # Nova runs with no vendor-data settings (spec: use the
+        # restart-on-change path for fragment updates and removal).
+        (base / VENDOR_DATA_FRAGMENT.name).unlink(missing_ok=True)
+        (base / VENDOR_DATA_STATIC.name).unlink(missing_ok=True)
+        return revision
+
+    output = _get_template(snap, "nova_vendor_data.conf.j2").render(render_context)
+    _write_private_file(base / VENDOR_DATA_FRAGMENT.name, output)
+
+    data = vendor_data.deserialize_static(static["data"]) if static_enabled else {}
+    _write_private_file(
+        base / VENDOR_DATA_STATIC.name,
+        json.dumps(
+            data,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+        ),
+    )
+
+    return revision
+
+
+def _staged_vendor_data_digest(base: Path) -> str:
+    """Return a digest of the staged input and credential files.
+
+    This must match the charm-side ``_staged_digest`` in the
+    openstack-hypervisor charm exactly (filename, NUL, length, NUL, data),
+    otherwise applied-revision detection silently breaks.
+    """
+    hasher = hashlib.sha256()
+    for path in (
+        base / VENDOR_DATA_INPUT.name,
+        base / VENDOR_DATA_CREDENTIAL.name,
+    ):
+        try:
+            data = path.read_bytes()
+        except OSError:
+            data = b""
+        hasher.update(path.name.encode() + b"\0")
+        hasher.update(str(len(data)).encode() + b"\0")
+        hasher.update(data)
+    return hasher.hexdigest()
+
+
+def _record_applied_vendor_data(snap: Snap, revision: str) -> None:
+    """Record the applied revision once the new configuration is active."""
+    base = snap.paths.common / VENDOR_DATA_DIR
+    _write_private_file(base / VENDOR_DATA_APPLIED.name, revision)
+    _write_private_file(
+        base / VENDOR_DATA_APPLIED_DIGEST.name,
+        _staged_vendor_data_digest(base),
+    )
+    (base / VENDOR_DATA_PENDING.name).unlink(missing_ok=True)
+
+
+def _vendor_data_service_active(snap: Snap) -> bool:
+    """Whether nova-compute currently reports active."""
+    try:
+        return bool(snap.services.list()["nova-compute"].active)
+    except Exception:
+        return False
+
+
+def _record_pending_vendor_data(snap: Snap) -> None:
+    """Record a rendered vendor-data revision once nova-compute is active.
+
+    snapd applies queued service tasks only after the hook exits, so a
+    revision rendered on an earlier hook is recorded here, on a later hook,
+    once nova-compute is running with the new configuration (spec: record
+    the revision after nova-compute restarts successfully).
+    """
+    base = snap.paths.common / VENDOR_DATA_DIR
+    pending = base / VENDOR_DATA_PENDING.name
+    if not pending.exists():
+        return
+    revision = pending.read_text(encoding="utf-8").strip()
+    if not _vendor_data_service_active(snap):
+        return
+    try:
+        config = vendor_data.deserialize_vendor_data(
+            (base / VENDOR_DATA_INPUT.name).read_text(encoding="utf-8")
+        )
+    except (OSError, vendor_data.VendorDataError):
+        return
+    if config["revision"] != revision:
+        # A newer revision was staged since; it supersedes the pending one.
+        pending.unlink(missing_ok=True)
+        return
+    logging.info(
+        "nova-compute restarted; recording applied vendor-data revision %s",
+        revision,
+    )
+    _record_applied_vendor_data(snap, revision)
+
+
 def configure(snap: Snap) -> None:
     """Runs the `configure` hook for the snap.
 
@@ -2733,12 +3007,28 @@ def configure(snap: Snap) -> None:
     ovs_deferred = not _microovn_ovs_ready(snap)
     _ensure_services_stopped(snap, exclude_services)
 
+    _record_pending_vendor_data(snap)
+
+    applied_vendor_data = None
     with RestartOnChange(
-        snap, {**TEMPLATES, **TLS_TEMPLATES}, exclude_services
+        snap, {**TEMPLATES, **TLS_TEMPLATES, **VENDOR_DATA_FILES}, exclude_services
     ) as restart_on_change:
         _render_templates(snap, context)
         _configure_tls(snap, configure_ovn_tls=not ovs_deferred)
         _configure_webdav_apache(snap, context)
+        applied_vendor_data = _configure_vendor_data(snap, context)
+
+    if applied_vendor_data is not None:
+        if "nova-compute" in restart_on_change.restarted_services:
+            # The restart is queued and snapd applies it after this hook
+            # exits; record the revision on a later hook once nova-compute
+            # is running with the new configuration.
+            _write_private_file(
+                snap.paths.common / VENDOR_DATA_PENDING,
+                applied_vendor_data,
+            )
+        else:
+            _record_applied_vendor_data(snap, applied_vendor_data)
 
     ovn_agent = "neutron-ovn-agent"
     if ovn_agent not in exclude_services and ovn_agent not in restart_on_change.restarted_services:
