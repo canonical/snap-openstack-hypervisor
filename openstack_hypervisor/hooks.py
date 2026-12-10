@@ -48,6 +48,7 @@ from openstack_hypervisor.bridge_datapath import (
     detect_current_mappings,
     resolve_bridge_mappings,
     resolve_ovs_changes,
+    validate_uplink_ownership,
 )
 from openstack_hypervisor.cli import pci_devices
 from openstack_hypervisor.cli.common import (
@@ -2021,13 +2022,19 @@ def _configure_ovn_external_networking(  # noqa: C901
                     f"{', '.join(sorted(missing_uplinks))}"
                 )
 
+    removals = []
     for bridge, change in changes["interface_changes"].items():
         if bridge in adopted_bridges or not change["removed"]:
             continue
         managed_ports = _get_external_ports_on_bridge(ovs_cli, bridge)
         for iface in change["removed"]:
             if iface in managed_ports:
-                _del_interface_from_bridge(ovs_cli, bridge, iface)
+                removals.append((bridge, iface))
+
+    if external_bridge_address == IPVANYNETWORK_UNSET:
+        validate_uplink_ownership(ovs_cli, existing_bridges, mappings, set(removals))
+    for bridge, iface in removals:
+        _del_interface_from_bridge(ovs_cli, bridge, iface)
 
     for bridge in changes["removed_bridges"]:
         bridge_ids = ovs_cli.list_table("Bridge", bridge, ["external_ids"]).get("external_ids", {})

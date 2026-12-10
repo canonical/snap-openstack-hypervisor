@@ -2209,6 +2209,56 @@ class TestMigrateLibvirtState:
 class TestProviderBridgeOwnership:
     """Cover provider bridge reconciliation when the hypervisor owns OVS."""
 
+    @pytest.mark.parametrize("adoption", ["", "br-data:physnet1::existing "])
+    def test_refuses_uplink_attached_to_another_bridge(self, mocker, adoption):
+        """Refuse the request before changing any provider settings."""
+        snap = mocker.Mock()
+        snap.config.get.side_effect = {
+            "network.ovn-sb-connection": "tcp:192.0.2.1:6642",
+            "network.bridge-mapping": adoption + "br-new:physnet2:bond1",
+        }.get
+        ovs = mocker.Mock()
+        ovs.list_bridges.return_value = ["br-data"]
+        ovs.get_bridge_physnet_map.return_value = {}
+        ovs.list_bridge_interfaces.return_value = ["bond1"]
+        ovs.vsctl.return_value = "bond1\n"
+        mocker.patch.object(hooks, "_wait_for_interface")
+        mocker.patch.object(hooks, "_delete_iptable_postrouting_rule")
+        mocker.patch.object(hooks, "_delete_ips_from_interface")
+        mocker.patch.object(hooks, "_ensure_single_nic_on_bridge")
+        mocker.patch.object(hooks, "_ensure_link_up")
+
+        with pytest.raises(ValueError, match="bond1.*br-new.*br-data"):
+            hooks._configure_ovn_external_networking(snap, ovs, {})
+
+        ovs.set.assert_not_called()
+        ovs.add_bridge.assert_not_called()
+        ovs.del_bridge.assert_not_called()
+        ovs.del_port.assert_not_called()
+        hooks._ensure_single_nic_on_bridge.assert_not_called()
+
+    def test_adoption_typo_does_not_change_ovs(self, mocker):
+        """Reject an adoption typo before applying provider config."""
+        mocker.patch("socket.if_nametoindex", side_effect=OSError)
+        snap = mocker.Mock()
+        snap.config.get.side_effect = {
+            "network.ovn-sb-connection": "tcp:192.0.2.1:6642",
+            "network.bridge-mapping": "br-data:physnet1:existing",
+        }.get
+        ovs = mocker.Mock()
+        ovs.list_bridges.return_value = []
+        ovs.get_bridge_physnet_map.return_value = {}
+        mocker.patch.object(hooks, "_wait_for_interface")
+        mocker.patch.object(hooks, "_delete_iptable_postrouting_rule")
+        mocker.patch.object(hooks, "_delete_ips_from_interface")
+        mocker.patch.object(hooks, "_ensure_single_nic_on_bridge")
+        mocker.patch.object(hooks, "_ensure_link_up")
+
+        with pytest.raises(ValueError, match="br-data:physnet1::existing"):
+            hooks._configure_ovn_external_networking(snap, ovs, {})
+
+        assert not ovs.mock_calls
+
     def test_active_remap_leaves_the_datapath_untouched(self, mocker):
         """Retain the mapping and uplink when the request tries to move a physnet."""
         config = mocker.Mock()

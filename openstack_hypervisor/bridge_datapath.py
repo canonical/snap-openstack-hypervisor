@@ -5,6 +5,7 @@ import contextlib
 import hashlib
 import json
 import logging
+import socket
 import subprocess
 import uuid
 from collections.abc import Generator
@@ -763,6 +764,14 @@ def resolve_bridge_mappings(  # noqa: C901
                 iface = None
             elif len(split) == 3:
                 bridge, physnet, iface = split
+                if iface == "existing":
+                    try:
+                        socket.if_nametoindex(iface)
+                    except OSError as exc:
+                        raise ValueError(
+                            f"Invalid provider bridge mapping {mapping!r}: "
+                            f"use {bridge}:{physnet}::existing to adopt a bridge"
+                        ) from exc
             elif require_existing_bridge:
                 bridge, physnet = split[:2]
                 iface = None
@@ -873,6 +882,34 @@ def resolve_ovs_changes(  # noqa: C901
             }
 
     return status
+
+
+def validate_uplink_ownership(
+    ovs_cli: OVSCli,
+    bridges: list[str],
+    mappings: list[BridgeMapping],
+    removals: set[tuple[str, str]],
+) -> None:
+    """Refuse uplink assignments that would take a port from another bridge."""
+    requested = {mapping.interface: mapping.bridge for mapping in mappings if mapping.interface}
+    if not requested:
+        return
+
+    targets = set(requested.values())
+    for bridge in bridges:
+        if targets == {bridge}:
+            continue
+        # A native OVS bond has a Port name and separate Interface names.
+        attached = ovs_cli.vsctl(
+            "list-ports", bridge, "--", "list-ifaces", bridge, skip_transaction=True
+        ).splitlines()
+        for uplink in attached:
+            target = requested.get(uplink)
+            if target and target != bridge and (bridge, uplink) not in removals:
+                raise ValueError(
+                    f"Cannot attach uplink {uplink} to {target}: "
+                    f"it is already attached to {bridge}"
+                )
 
 
 def detect_current_mappings(  # noqa: C901
