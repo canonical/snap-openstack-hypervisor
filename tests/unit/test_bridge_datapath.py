@@ -16,7 +16,6 @@ from openstack_hypervisor.bridge_datapath import (
     generate_stable_laa_mac,
     resolve_bridge_mappings,
     resolve_ovs_changes,
-    update_mappings_from_rename,
 )
 
 # Note: BridgeMapping field order is (bridge, physnet, interface)
@@ -27,12 +26,20 @@ mapping = [
 
 
 class TestBridgeChangesResolution:
+    def test_renaming_physnet_keeps_bridge_uplink(self):
+        changes = resolve_ovs_changes(
+            [BridgeMapping("br-data", "physnet1", "eth0")],
+            [BridgeMapping("br-data", "physnet2", "eth0")],
+        )
+
+        assert changes["interface_changes"] == {}
+
     def test_no_change(self):
         assert resolve_ovs_changes(
             mapping,
             mapping,
         ) == {
-            "renamed_bridges": [],
+            "bridge_remaps": {},
             "added_bridges": [],
             "removed_bridges": [],
             "interface_changes": {},
@@ -44,7 +51,7 @@ class TestBridgeChangesResolution:
             mapping,
             new_map,
         ) == {
-            "renamed_bridges": [],
+            "bridge_remaps": {},
             "added_bridges": ["br-physnet3"],
             "removed_bridges": [],
             "interface_changes": {"br-physnet3": {"removed": [], "added": ["eth1"]}},
@@ -56,7 +63,7 @@ class TestBridgeChangesResolution:
             mapping,
             new_map,
         ) == {
-            "renamed_bridges": [],
+            "bridge_remaps": {},
             "added_bridges": [],
             "removed_bridges": ["br-physnet2"],
             "interface_changes": {"br-physnet2": {"removed": ["eth1"], "added": []}},
@@ -71,7 +78,7 @@ class TestBridgeChangesResolution:
             mapping,
             new_map,
         ) == {
-            "renamed_bridges": [("br-ex", "br-exotic")],
+            "bridge_remaps": {"physnet1": ("br-ex", "br-exotic")},
             "added_bridges": [],
             "removed_bridges": [],
             "interface_changes": {},
@@ -86,7 +93,7 @@ class TestBridgeChangesResolution:
             mapping,
             new_map,
         ) == {
-            "renamed_bridges": [],
+            "bridge_remaps": {},
             "added_bridges": [],
             "removed_bridges": [],
             "interface_changes": {"br-physnet2": {"removed": ["eth1"], "added": []}},
@@ -102,7 +109,7 @@ class TestBridgeChangesResolution:
             mapping,
             new_map,
         ) == {
-            "renamed_bridges": [],
+            "bridge_remaps": {},
             "added_bridges": [],
             "removed_bridges": [],
             "interface_changes": {"br-physnet2": {"removed": [], "added": ["eth2"]}},
@@ -122,14 +129,10 @@ class TestBridgeChangesResolution:
             old_map,
             new_map,
         ) == {
-            "renamed_bridges": [("br-old", "br-new")],
-            "added_bridges": ["br-physnet3"],
+            "bridge_remaps": {"physnet1": ("br-old", "br-new")},
+            "added_bridges": [],
             "removed_bridges": [],
-            "interface_changes": {
-                "br-physnet2": {"removed": ["eth1"], "added": ["eth2"]},
-                "br-physnet3": {"removed": [], "added": ["eth1"]},
-                "br-old": {"removed": ["eth0"], "added": ["eth4"]},
-            },
+            "interface_changes": {},
         }
 
     def test_physnet_move(self):
@@ -145,7 +148,7 @@ class TestBridgeChangesResolution:
             old_map,
             new_map,
         ) == {
-            "renamed_bridges": [],
+            "bridge_remaps": {},
             "added_bridges": ["br-physnet3"],
             "removed_bridges": [
                 "br-physnet2",
@@ -352,7 +355,7 @@ class TestDetectCurrentMappings:
             command = tuple(args)
             if command == ("list-br",):
                 return "br-data\nbr-ex\n"
-            if command == ("get", "open", ".", "external_ids:ovn-bridge-mappings"):
+            if command == ("--if-exists", "get", "open", ".", "external_ids:ovn-bridge-mappings"):
                 return '"physnet2:br-data,physnet1:br-ex"\n'
             if command == ("list-ifaces", "br-data"):
                 return "br-data\nbond0\n"
@@ -435,43 +438,6 @@ class TestGenerateStableLaaMac:
         # first octet 00 does not have the LAA bit (0x02) set
         with pytest.raises(ValueError):
             generate_stable_laa_mac("00:C5", "physnet", "machine")
-
-
-class TestUpdateMappingsFromRename:
-    def test_no_renames(self):
-        mappings = [BridgeMapping("br-ex", "physnet1", "eth0")]
-        assert update_mappings_from_rename(mappings, []) == mappings
-
-    def test_rename_existing_bridge(self):
-        mappings = [BridgeMapping("br-new", "physnet1", "eth0")]
-        renames = [("br-old", "br-new")]
-        expected = [BridgeMapping("br-old", "physnet1", "eth0")]
-        assert update_mappings_from_rename(mappings, renames) == expected
-
-    def test_rename_non_existing_bridge(self):
-        mappings = [BridgeMapping("br-other", "physnet1", "eth0")]
-        renames = [("br-old", "br-new")]
-        assert update_mappings_from_rename(mappings, renames) == mappings
-
-    def test_multiple_renames(self):
-        mappings = [
-            BridgeMapping("br-new1", "physnet1", "eth0"),
-            BridgeMapping("br-new2", "physnet2", "eth1"),
-            BridgeMapping("br-static", "physnet3", "eth2"),
-        ]
-        renames = [("br-old1", "br-new1"), ("br-old2", "br-new2")]
-        expected = [
-            BridgeMapping("br-old1", "physnet1", "eth0"),
-            BridgeMapping("br-old2", "physnet2", "eth1"),
-            BridgeMapping("br-static", "physnet3", "eth2"),
-        ]
-        assert update_mappings_from_rename(mappings, renames) == expected
-
-    def test_rename_with_missing_mapping(self):
-        # Rename exists but no mapping uses the new name
-        mappings = [BridgeMapping("br-static", "physnet3", "eth2")]
-        renames = [("br-old", "br-new")]
-        assert update_mappings_from_rename(mappings, renames) == mappings
 
 
 class TestOVSCli:

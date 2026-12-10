@@ -48,7 +48,7 @@ from openstack_hypervisor.bridge_datapath import (
     detect_current_mappings,
     resolve_bridge_mappings,
     resolve_ovs_changes,
-    update_mappings_from_rename,
+    validate_uplink_ownership,
 )
 from openstack_hypervisor.cli import pci_devices
 from openstack_hypervisor.cli.common import (
@@ -569,7 +569,6 @@ DEFAULT_CONFIG = {
     # Neutron
     # These 2 options are deprecated, kept as a compatibility layer
     "network.physnet-name": "physnet1",
-    "network.external-bridge": "br-ex",
     "network.external-bridge-address": IPVANYNETWORK_UNSET,
     "network.bridge-mapping": UNSET,
     "network.dns-servers": "8.8.8.8",
@@ -1964,10 +1963,17 @@ def _configure_ovn_external_networking(  # noqa: C901
 
     config = _config_get(snap)
 
+    external_bridge_address = config("network.external-bridge-address") or IPVANYNETWORK_UNSET
+    external_bridge = config("network.external-bridge")
+    external_nic = config("network.external-nic")
+    if not external_bridge and (external_nic or external_bridge_address != IPVANYNETWORK_UNSET):
+        # Older deployments declare local intent with just an address or NIC.
+        external_bridge = "br-ex"
+
     mappings = resolve_bridge_mappings(
-        config("network.external-bridge"),
+        external_bridge,
         config("network.physnet-name"),
-        config("network.external-nic"),
+        external_nic,
         config("network.bridge-mapping"),
     )
 
@@ -1975,33 +1981,81 @@ def _configure_ovn_external_networking(  # noqa: C901
         logging.info("OVN external networking not configured, skipping.")
         return
 
-    external_bridge_address = snap.config.get("network.external-bridge-address")
-    if len(mappings) > 1 and external_bridge_address != IPVANYNETWORK_UNSET:
+    existing_bridges = ovs_cli.list_bridges()
+    adopted_bridges = {mapping.bridge for mapping in mappings if mapping.require_existing_bridge}
+    if missing := adopted_bridges - set(existing_bridges):
+        raise ValueError(f"Expected existing OVS provider bridge(s): {', '.join(sorted(missing))}")
+    if adopted_bridges and external_bridge_address != IPVANYNETWORK_UNSET:
+        raise ValueError("An adopted provider bridge cannot be used for local networking.")
+
+    current_mappings = detect_current_mappings(
+        ovs_cli, bridges=existing_bridges, fail_on_error=True
+    )
+    changes = resolve_ovs_changes(current_mappings, mappings)
+    if remaps := changes["bridge_remaps"]:
         logging.warning(
-            "External bridge address configuration is supported only for localnet (i.e. no external nics)."
+            "Keeping the current provider network configuration. "
+            "Bridge remaps require a separate cutover: %s",
+            ", ".join(
+                f"{physnet} ({current} -> {requested})"
+                for physnet, (current, requested) in remaps.items()
+            ),
         )
         return
 
-    current_mappings = detect_current_mappings(ovs_cli)
+    if len(mappings) > 1 and external_bridge_address != IPVANYNETWORK_UNSET:
+        logging.warning(
+            "External bridge address configuration is supported only for localnet "
+            "(i.e. no external nics)."
+        )
+        return
 
-    changes = resolve_ovs_changes(current_mappings, mappings)
-    logging.debug("OVS external networking changes: %s", changes)
+    for mapping in mappings:
+        if not mapping.require_existing_bridge:
+            continue
+        _wait_for_interface(mapping.bridge)
+        if mapping.expected_uplinks:
+            attached = ovs_cli.list_bridge_interfaces(mapping.bridge)
+            if missing_uplinks := set(mapping.expected_uplinks).difference(attached):
+                raise ValueError(
+                    f"OVS bridge {mapping.bridge} is missing expected uplink(s): "
+                    f"{', '.join(sorted(missing_uplinks))}"
+                )
 
-    mappings = update_mappings_from_rename(mappings, changes["renamed_bridges"])
-
+    removals = []
     for bridge, change in changes["interface_changes"].items():
+        if bridge in adopted_bridges or not change["removed"]:
+            continue
+        managed_ports = _get_external_ports_on_bridge(ovs_cli, bridge)
         for iface in change["removed"]:
-            logging.info(f"Removing interface {iface} from bridge {bridge}")
-            _del_interface_from_bridge(ovs_cli, bridge, iface)
-            # Adding interfaces is handled later.
+            if iface in managed_ports:
+                removals.append((bridge, iface))
+
+    if external_bridge_address == IPVANYNETWORK_UNSET:
+        validate_uplink_ownership(ovs_cli, existing_bridges, mappings, set(removals))
+    for bridge, iface in removals:
+        _del_interface_from_bridge(ovs_cli, bridge, iface)
 
     for bridge in changes["removed_bridges"]:
-        logging.info(f"Removing ovs bridge {bridge}")
+        bridge_ids = ovs_cli.list_table("Bridge", bridge, ["external_ids"]).get("external_ids", {})
+        if bridge_ids.get("microstack-function") != "ext-bridge":
+            logging.info("Keeping OVS bridge %s without a snap ownership marker", bridge)
+            continue
+        if ovs_cli.vsctl("list-ports", bridge, skip_transaction=True).strip():
+            logging.warning("Keeping OVS bridge %s because it still has ports", bridge)
+            continue
         ovs_cli.del_bridge(bridge)
 
     for bridge in changes["added_bridges"]:
-        logging.info(f"Adding ovs bridge {bridge}")
-        ovs_cli.add_bridge(bridge, _get_datapath_type(context), "protocols=OpenFlow13,OpenFlow15")
+        if bridge in existing_bridges:
+            continue
+        ovs_cli.add_bridge(
+            bridge,
+            _get_datapath_type(context),
+            "protocols=OpenFlow13,OpenFlow15",
+            "external_ids:microstack-function=ext-bridge",
+            may_exist=False,
+        )
 
     ovs_cli.set(
         "open",
@@ -2011,7 +2065,8 @@ def _configure_ovn_external_networking(  # noqa: C901
     )
 
     for mapping in mappings:
-        _wait_for_interface(mapping.bridge)
+        if not mapping.require_existing_bridge:
+            _wait_for_interface(mapping.bridge)
 
     comment = "openstack-hypervisor external network rule"
     if len(mappings) == 1 and external_bridge_address != IPVANYNETWORK_UNSET:
@@ -2026,8 +2081,10 @@ def _configure_ovn_external_networking(  # noqa: C901
 
     # We're in external net mode
     _delete_iptable_postrouting_rule(comment)
-    enable_as_gateway = False
+    enable_as_gateway = bool(adopted_bridges)
     for mapping in mappings:
+        if mapping.require_existing_bridge:
+            continue
         logging.info(f"Resetting external bridge {mapping.bridge} configuration")
         _delete_ips_from_interface(mapping.bridge)
         if mapping.interface:
@@ -2052,7 +2109,7 @@ def _configure_ovn_external_networking(  # noqa: C901
         },
     )
 
-    # If we have at least one external nic, enable chassis as gateway
+    # A dedicated uplink or an adopted bridge can provide external access.
     if enable_as_gateway:
         _enable_chassis_as_gateway(ovs_cli)
     else:
