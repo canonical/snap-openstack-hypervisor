@@ -402,14 +402,18 @@ class TestHooks:
         mock_libvirt.open.return_value = conn_mock
         mock_set_secret = mocker.patch.object(hooks, "_set_secret")
         conn_mock.listSecrets.return_value = []
-        hooks._ensure_secret("uuid1", "secret")
-        mock_set_secret.assert_called_once_with(conn_mock, "uuid1", "secret")
+        conn_mock.listAllSecrets.return_value = []
+        hooks._ensure_secret("uuid1", "c2VjcmV0")
+        mock_set_secret.assert_called_once_with(
+            conn_mock, "uuid1", "c2VjcmV0", hooks.LEGACY_SECRET_USAGE
+        )
 
     def test_ensure_secret_secret_exists(self, mocker):
         conn_mock = mocker.Mock()
         mock_libvirt = mocker.Mock()
         secret_mock = mocker.Mock()
         secret_mock.value.return_value = b"secret"
+        secret_mock.usageID.return_value = hooks.LEGACY_SECRET_USAGE
         mock_get_libvirt = mocker.patch.object(hooks, "_get_libvirt")
         mock_get_libvirt.return_value = mock_libvirt
         mock_libvirt.open.return_value = conn_mock
@@ -425,6 +429,7 @@ class TestHooks:
         mock_libvirt = mocker.Mock()
         secret_mock = mocker.Mock()
         secret_mock.value.return_value = b"wrong"
+        secret_mock.usageID.return_value = hooks.LEGACY_SECRET_USAGE
         mock_get_libvirt = mocker.patch.object(hooks, "_get_libvirt")
         mock_get_libvirt.return_value = mock_libvirt
         mock_libvirt.open.return_value = conn_mock
@@ -432,7 +437,9 @@ class TestHooks:
         conn_mock.listSecrets.return_value = ["uuid1"]
         conn_mock.secretLookupByUUIDString.return_value = secret_mock
         hooks._ensure_secret("uuid1", "c2VjcmV0")
-        mock_set_secret.assert_called_once_with(conn_mock, "uuid1", "c2VjcmV0")
+        secret_mock.setValue.assert_called_once_with(b"secret")
+        secret_mock.undefine.assert_not_called()
+        mock_set_secret.assert_not_called()
 
     def test_ensure_secret_secret_missing_value(self, mocker):
         class FakeError(Exception):
@@ -445,6 +452,7 @@ class TestHooks:
         mock_libvirt.VIR_ERR_NO_SECRET = 42
         secret_mock = mocker.Mock()
         secret_mock.value.side_effect = FakeError()
+        secret_mock.usageID.return_value = hooks.LEGACY_SECRET_USAGE
         mock_get_libvirt = mocker.patch.object(hooks, "_get_libvirt")
         mock_get_libvirt.return_value = mock_libvirt
         mock_libvirt.open.return_value = conn_mock
@@ -452,7 +460,9 @@ class TestHooks:
         conn_mock.listSecrets.return_value = ["uuid1"]
         conn_mock.secretLookupByUUIDString.return_value = secret_mock
         hooks._ensure_secret("uuid1", "c2VjcmV0")
-        mock_set_secret.assert_called_once_with(conn_mock, "uuid1", "c2VjcmV0")
+        secret_mock.setValue.assert_called_once_with(b"secret")
+        secret_mock.undefine.assert_not_called()
+        mock_set_secret.assert_not_called()
 
     def test_detect_compute_flavors_no_rights(self, mocker, snap):
         mocker.patch("pathlib.Path.read_text", mock.Mock(side_effect=PermissionError))
@@ -2038,3 +2048,320 @@ class TestMigrateLibvirtState:
 
         dest = snap.paths.common / "var/lib/libvirt"
         assert (dest / "nvram").is_dir()
+
+
+class _Opts(dict):
+    def as_dict(self):
+        return dict(self)
+
+
+def _config(snap, mocker, compute=None, ceph_access=None):
+    """snap.config.get_options returning compute and (optionally) ceph-access."""
+
+    def get_options(*keys):
+        if keys == ("compute",):
+            return _Opts({"compute": compute or {}})
+        if keys == ("ceph-access",):
+            if ceph_access is None:
+                raise UnknownConfigKey("ceph-access")
+            return _Opts({"ceph-access": ceph_access})
+        raise AssertionError(f"unexpected keys {keys}")
+
+    mocker.patch.object(snap.config, "get_options", side_effect=get_options)
+
+
+def _secret(mocker, uuid, usage, usage_type=5):
+    s = mocker.Mock()
+    s.UUIDString.return_value = uuid
+    s.usageID.return_value = usage
+    s.usageType.return_value = usage_type
+    return s
+
+
+@pytest.fixture
+def libvirt_mock(mocker):
+    lv = mocker.Mock()
+    lv.VIR_SECRET_USAGE_TYPE_CEPH = 5
+    lv.libvirtError = type("libvirtError", (Exception,), {})
+    mocker.patch.object(hooks, "_get_libvirt", return_value=lv)
+    lv.open.return_value.listAllSecrets.return_value = []
+    return lv
+
+
+class TestCephSecrets:
+    def test_set_secret_usage_in_xml(self, mocker):
+        conn = mocker.Mock()
+        hooks._set_secret(conn, "u1", "c2VjcmV0", "ceph-access.ceph-a")
+        xml = conn.secretDefineXML.call_args.args[0]
+        assert "<name>ceph-access.ceph-a</name>" in xml
+
+    def test_desired_legacy_only(self, snap, mocker):
+        """Old charm (no ceph-access key): only the legacy secret."""
+        _config(snap, mocker, compute={"rbd-secret-uuid": "u1", "rbd-key": "k1"})
+        assert hooks._desired_ceph_secrets(snap) == {"u1": ("k1", hooks.LEGACY_SECRET_USAGE)}
+
+    def test_desired_backends(self, snap, mocker):
+        _config(
+            snap,
+            mocker,
+            ceph_access={
+                "ceph-a": {"uuid": "u1", "key": "k1"},
+                "ceph-b": {"uuid": "u2", "key": "k2"},
+            },
+        )
+        assert hooks._desired_ceph_secrets(snap) == {
+            "u1": ("k1", "ceph-access.ceph-a"),
+            "u2": ("k2", "ceph-access.ceph-b"),
+        }
+
+    def test_desired_shared_uuid_defined_once(self, snap, mocker):
+        """compute.rbd-* pointing at a backend's uuid: one entry, backend usage."""
+        _config(
+            snap,
+            mocker,
+            compute={"rbd-secret-uuid": "u1", "rbd-key": "k1"},
+            ceph_access={"ceph-a": {"uuid": "u1", "key": "k1"}},
+        )
+        assert hooks._desired_ceph_secrets(snap) == {"u1": ("k1", "ceph-access.ceph-a")}
+
+    def test_desired_skips_incomplete(self, snap, mocker):
+        _config(snap, mocker, ceph_access={"ceph-a": {"uuid": "u1"}})
+        assert hooks._desired_ceph_secrets(snap) == {}
+
+    def test_configure_defines_each_backend(self, snap, mocker, libvirt_mock):
+        _config(
+            snap,
+            mocker,
+            ceph_access={
+                "ceph-a": {"uuid": "u1", "key": "k1"},
+                "ceph-b": {"uuid": "u2", "key": "k2"},
+            },
+        )
+        ensure = mocker.patch.object(hooks, "_ensure_secret")
+        hooks._configure_ceph(snap)
+        ensure.assert_any_call("u1", "k1", "ceph-access.ceph-a")
+        ensure.assert_any_call("u2", "k2", "ceph-access.ceph-b")
+
+    def test_configure_continues_after_failure(self, snap, mocker, libvirt_mock):
+        """One failing backend does not stop the others, but fails the hook."""
+        _config(
+            snap,
+            mocker,
+            ceph_access={
+                "ceph-a": {"uuid": "u1", "key": "k1"},
+                "ceph-b": {"uuid": "u2", "key": "k2"},
+            },
+        )
+        ensure = mocker.patch.object(
+            hooks,
+            "_ensure_secret",
+            side_effect=[libvirt_mock.libvirtError("boom"), None],
+        )
+        with pytest.raises(hooks.CephSecretError, match="u1"):
+            hooks._configure_ceph(snap)
+        assert ensure.call_count == 2
+
+    def test_prune_removes_stale_backend(self, snap, mocker, libvirt_mock):
+        stale = _secret(mocker, "u-old", "ceph-access.ceph-old")
+        libvirt_mock.open.return_value.listAllSecrets.return_value = [stale]
+        _config(snap, mocker, ceph_access={"ceph-a": {"uuid": "u1", "key": "k1"}})
+        mocker.patch.object(hooks, "_ensure_secret")
+        hooks._configure_ceph(snap)
+        stale.undefine.assert_called_once()
+
+    def test_prune_keeps_foreign_and_legacy(self, snap, mocker, libvirt_mock):
+        """Legacy-usage, non-ceph and other-named secrets are never removed."""
+        legacy = _secret(mocker, "u-leg", hooks.LEGACY_SECRET_USAGE)
+        other = _secret(mocker, "u-x", "client.someone secret")
+        volume = _secret(mocker, "u-v", "/var/lib/vol", usage_type=1)
+        libvirt_mock.open.return_value.listAllSecrets.return_value = [
+            legacy,
+            other,
+            volume,
+        ]
+        _config(snap, mocker, ceph_access={})
+        mocker.patch.object(hooks, "_ensure_secret")
+        hooks._configure_ceph(snap)
+        for s in (legacy, other, volume):
+            s.undefine.assert_not_called()
+
+    def test_prune_keeps_uuid_still_used_by_compute(self, snap, mocker, libvirt_mock):
+        """Backend removed but nova's fallback still points at it: kept."""
+        s = _secret(mocker, "u1", "ceph-access.ceph-a")
+        libvirt_mock.open.return_value.listAllSecrets.return_value = [s]
+        _config(
+            snap,
+            mocker,
+            compute={"rbd-secret-uuid": "u1", "rbd-key": "k1"},
+            ceph_access={},
+        )
+        mocker.patch.object(hooks, "_ensure_secret")
+        hooks._configure_ceph(snap)
+        s.undefine.assert_not_called()
+
+    def test_ensure_new_uuid_replaces_old_secret(self, mocker, libvirt_mock):
+        """Re-created backend (same app, new uuid): the old secret is replaced."""
+        conn = libvirt_mock.open.return_value
+        old = _secret(mocker, "u-old", "ceph-access.ceph-a")
+        conn.listSecrets.return_value = ["u-old"]
+        conn.listAllSecrets.return_value = [old]
+        set_secret = mocker.patch.object(hooks, "_set_secret")
+
+        hooks._ensure_secret("u-new", "c2VjcmV0", "ceph-access.ceph-a")
+
+        old.undefine.assert_called_once_with()
+        set_secret.assert_called_once_with(conn, "u-new", "c2VjcmV0", "ceph-access.ceph-a")
+        conn.secretDefineXML.assert_not_called()
+
+    def test_ensure_new_uuid_failure_restores_old_secret(self, mocker, libvirt_mock):
+        """If the new uuid is rejected, the old secret and value come back."""
+        conn = libvirt_mock.open.return_value
+        old = _secret(mocker, "u-old", "ceph-access.ceph-a")
+        old.XMLDesc.return_value = "<secret>old</secret>"
+        old.value.return_value = b"old-key"
+        conn.listSecrets.return_value = ["u-old"]
+        conn.listAllSecrets.return_value = [old]
+        mocker.patch.object(
+            hooks, "_set_secret", side_effect=libvirt_mock.libvirtError("rejected")
+        )
+
+        with pytest.raises(libvirt_mock.libvirtError):
+            hooks._ensure_secret("u-new", "c2VjcmV0", "ceph-access.ceph-a")
+
+        conn.secretDefineXML.assert_called_once_with("<secret>old</secret>")
+        conn.secretDefineXML.return_value.setValue.assert_called_once_with(b"old-key")
+
+    def test_ensure_half_defined_secret_removed_before_restore(self, mocker, libvirt_mock):
+        """New secret defined but its value rejected: it goes before the restore."""
+        conn = libvirt_mock.open.return_value
+        old = _secret(mocker, "u-old", "ceph-access.ceph-a")
+        conn.listSecrets.return_value = ["u-old"]
+        conn.listAllSecrets.return_value = [old]
+
+        def define_then_fail(*args):
+            conn.listSecrets.return_value = ["u-new"]
+            raise libvirt_mock.libvirtError("bad value")
+
+        mocker.patch.object(hooks, "_set_secret", side_effect=define_then_fail)
+
+        with pytest.raises(libvirt_mock.libvirtError):
+            hooks._ensure_secret("u-new", "c2VjcmV0", "ceph-access.ceph-a")
+
+        conn.secretLookupByUUIDString.assert_called_with("u-new")
+        conn.secretLookupByUUIDString.return_value.undefine.assert_called_once_with()
+        conn.secretDefineXML.assert_called_once_with(old.XMLDesc.return_value)
+
+    def test_ensure_in_place_update_failure_raises(self, mocker, libvirt_mock):
+        """A rejected value update raises, and never undefines the secret."""
+        conn = libvirt_mock.open.return_value
+        existing = _secret(mocker, "u1", "ceph-access.ceph-a")
+        existing.value.return_value = b"wrong"
+        existing.setValue.side_effect = libvirt_mock.libvirtError("rejected")
+        conn.listSecrets.return_value = ["u1"]
+        conn.secretLookupByUUIDString.return_value = existing
+
+        with pytest.raises(libvirt_mock.libvirtError):
+            hooks._ensure_secret("u1", "c2VjcmV0", "ceph-access.ceph-a")
+
+        existing.undefine.assert_not_called()
+
+    def test_ensure_usage_change_replaces_same_uuid(self, mocker, libvirt_mock):
+        """Same uuid under a new usage name: the definition is replaced."""
+        conn = libvirt_mock.open.return_value
+        existing = _secret(mocker, "u1", hooks.LEGACY_SECRET_USAGE)
+        conn.listSecrets.return_value = ["u1"]
+        conn.secretLookupByUUIDString.return_value = existing
+        set_secret = mocker.patch.object(hooks, "_set_secret")
+
+        hooks._ensure_secret("u1", "c2VjcmV0", "ceph-access.ceph-a")
+
+        existing.undefine.assert_called_once_with()
+        set_secret.assert_called_once_with(conn, "u1", "c2VjcmV0", "ceph-access.ceph-a")
+
+    def test_configure_without_ceph_tolerates_unavailable_libvirt(
+        self, snap, mocker, libvirt_mock
+    ):
+        """No ceph settings: libvirt being down must not fail the hook."""
+        _config(snap, mocker, ceph_access={})
+        libvirt_mock.open.side_effect = libvirt_mock.libvirtError("no socket")
+
+        hooks._configure_ceph(snap)
+
+    def test_configure_fails_when_needed_secret_cannot_be_set(self, snap, mocker, libvirt_mock):
+        """A backend is configured but libvirt is down: the hook must fail."""
+        _config(snap, mocker, ceph_access={"ceph-a": {"uuid": "u1", "key": "c2VjcmV0"}})
+        libvirt_mock.open.side_effect = libvirt_mock.libvirtError("no socket")
+
+        with pytest.raises(hooks.CephSecretError, match="ceph-access.ceph-a"):
+            hooks._configure_ceph(snap)
+
+    def test_prune_keeps_secret_restored_after_failed_replace(self, snap, mocker, libvirt_mock):
+        """A failed uuid change leaves the old secret, and prune keeps it."""
+        old = _secret(mocker, "u-old", "ceph-access.ceph-a")
+        libvirt_mock.open.return_value.listAllSecrets.return_value = [old]
+        _config(snap, mocker, ceph_access={"ceph-a": {"uuid": "u-new", "key": "k"}})
+        mocker.patch.object(
+            hooks, "_ensure_secret", side_effect=libvirt_mock.libvirtError("rejected")
+        )
+
+        with pytest.raises(hooks.CephSecretError):
+            hooks._configure_ceph(snap)
+
+        old.undefine.assert_not_called()
+
+    def test_prune_failure_does_not_fail_configure(self, snap, mocker, libvirt_mock):
+        """A stale secret that won't go is logged and retried next time."""
+        stale = _secret(mocker, "u-old", "ceph-access.ceph-old")
+        stale.undefine.side_effect = libvirt_mock.libvirtError("busy")
+        libvirt_mock.open.return_value.listAllSecrets.return_value = [stale]
+        _config(snap, mocker, ceph_access={"ceph-a": {"uuid": "u1", "key": "k1"}})
+        mocker.patch.object(hooks, "_ensure_secret")
+
+        hooks._configure_ceph(snap)
+
+    def test_configure_hook_finishes_before_raising_ceph_error(self, mocker, snap):
+        """Masakari and SR-IOV are still configured when ceph fails."""
+        snap.services.list.return_value = {}
+        for name in (
+            "_mkdirs",
+            "_update_default_config",
+            "_setup_secrets",
+            "_detect_compute_flavors",
+            "_render_templates",
+            "_ensure_services_started",
+            "_configure_webdav_apache",
+            "_configure_kvm",
+            "_configure_monitoring_services",
+            "_configure_tls",
+            "_configure_networking",
+        ):
+            mocker.patch.object(hooks, name)
+        mocker.patch.object(hooks, "_get_configure_context", return_value={"network": {}})
+        mocker.patch.object(hooks, "_get_exclude_services", return_value=[])
+        mocker.patch.object(hooks, "OVSCli", return_value=mock.Mock())
+        restart_on_change = mock.Mock(restarted_services=set())
+        mocker.patch.object(hooks, "RestartOnChange", return_value=nullcontext(restart_on_change))
+        mocker.patch.object(
+            hooks, "_configure_ceph", side_effect=hooks.CephSecretError("u1 (ceph-access.a)")
+        )
+        masakari = mocker.patch.object(hooks, "_configure_masakari_services")
+        sriov = mocker.patch.object(hooks, "_configure_sriov_agent_service")
+
+        with pytest.raises(hooks.CephSecretError):
+            hooks.configure(snap)
+
+        masakari.assert_called_once()
+        sriov.assert_called_once()
+
+    def test_prune_skipped_when_a_secret_fails(self, snap, mocker, libvirt_mock):
+        stale = _secret(mocker, "u-old", "ceph-access.ceph-old")
+        libvirt_mock.open.return_value.listAllSecrets.return_value = [stale]
+        _config(snap, mocker, ceph_access={"ceph-new": {"uuid": "u-new", "key": "k"}})
+        mocker.patch.object(
+            hooks, "_ensure_secret", side_effect=libvirt_mock.libvirtError("rejected")
+        )
+
+        with pytest.raises(hooks.CephSecretError):
+            hooks._configure_ceph(snap)
+
+        stale.undefine.assert_not_called()
