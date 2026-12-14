@@ -256,6 +256,14 @@ parts:
       fi
       craftctl set version="${version}"
 
+  snapshots:
+    plugin: nil
+    override-build: |
+      set -eu
+      install -D -m 0644 \
+        "$CRAFT_PROJECT_DIR/snap/snapshots.yaml" \
+        "$CRAFT_PART_INSTALL/meta/snapshots.yaml"
+
   kvm-support:
     plugin: nil
     build-attributes:

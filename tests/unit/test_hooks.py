@@ -1656,6 +1656,17 @@ class TestRestartOnChange:
 
         restart_services.assert_called_once_with(snap, {"service"})
 
+    def test_removed_file_restarts_service(self, mocker, snap):
+        config = snap.paths.common / "service.conf"
+        config.parent.mkdir(parents=True)
+        config.write_text("before")
+        restart_services = mocker.patch.object(hooks, "_restart_services")
+
+        with hooks.RestartOnChange(snap, {Path("service.conf"): {"services": ["service"]}}):
+            config.unlink()
+
+        restart_services.assert_called_once_with(snap, {"service"})
+
 
 class TestConfigureTLS:
     """Tests for TLS configuration orchestration."""

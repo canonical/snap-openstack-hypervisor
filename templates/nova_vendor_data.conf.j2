@@ -1,0 +1,25 @@
+{% if vendor_data.dynamic_enabled or vendor_data.static_enabled -%}
+[api]
+vendordata_providers = {{ vendor_data.providers }}
+{% if vendor_data.dynamic_enabled -%}
+vendordata_dynamic_targets = {{ vendor_data.dynamic_targets }}
+vendordata_dynamic_connect_timeout = {{ vendor_data.connect_timeout }}
+vendordata_dynamic_read_timeout = {{ vendor_data.read_timeout }}
+vendordata_dynamic_failure_fatal = {{ 'true' if vendor_data.failure_fatal else 'false' }}
+{% if vendor_data.ssl_certfile -%}
+vendordata_dynamic_ssl_certfile = {{ vendor_data.ssl_certfile }}
+{% endif -%}
+{% endif -%}
+{% if vendor_data.enabled -%}
+vendordata_jsonfile_path = {{ vendor_data.jsonfile_path }}
+{% endif %}
+
+{% if vendor_data.dynamic_enabled -%}
+[vendordata_dynamic_auth]
+auth_type = v3applicationcredential
+auth_url = {{ vendor_data.auth_url }}
+application_credential_id = {{ vendor_data.application_credential_id }}
+application_credential_secret = {{ vendor_data.application_credential_secret }}
+region_name = {{ vendor_data.region_name }}
+{% endif -%}
+{% endif -%}

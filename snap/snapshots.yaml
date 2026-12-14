@@ -1,0 +1,5 @@
+# The vendor-data staging area contains an application credential and the
+# rendered Nova configuration fragment.  It must not be captured in snap data
+# snapshots: restoring a snapshot would otherwise reinstate an old credential.
+exclude:
+  - $SNAP_COMMON/etc/nova/vendor-data
