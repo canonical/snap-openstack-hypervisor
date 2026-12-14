@@ -6,6 +6,7 @@ import importlib.util
 import json
 import os
 import stat
+import subprocess
 import sys
 import threading
 from pathlib import Path
@@ -764,6 +765,50 @@ class TestMasakariLookup:
         assert svc.masakari_host_on_maintenance(snap) is None
 
 
+class TestFencingRobustness:
+    """Fencing must run even when the status probes fail (hmlanigan review)."""
+
+    def test_probe_failure_does_not_block_fencing(self, svc, monkeypatch):
+        """A failing nova-compute status probe must not stop the fencing steps."""
+        stop = MagicMock()
+        shutdown = MagicMock()
+        monkeypatch.setattr(svc, "stop_nova_compute", stop)
+        monkeypatch.setattr(svc, "shutdown_vms", shutdown)
+        snap = MagicMock()
+        snap.services.list.side_effect = RuntimeError("snapd is restarting")
+        monkeypatch.setattr(svc, "Snap", lambda: snap)
+
+        response = json.loads(svc.handle_network_status(_message("nic-down")))
+
+        assert response["status"] == "success"
+        stop.assert_called_once()
+        shutdown.assert_called_once()
+        state = svc.load_state()
+        assert state["nova_compute_stopped"] is True
+        assert state["fencing_completed"] is True
+
+    def test_virsh_list_timeout_keeps_the_record_incomplete(self, svc, monkeypatch):
+        """A hung virsh list must not mark fencing complete: recovery retries it."""
+        _fake_snap(monkeypatch, svc, {"nova-compute": _service(True)})
+        stop = MagicMock()
+        monkeypatch.setattr(svc, "stop_nova_compute", stop)
+        seen = {}
+
+        def timed_out(args, **kwargs):
+            seen["timeout"] = kwargs.get("timeout")
+            raise subprocess.TimeoutExpired(cmd=args, timeout=svc.VIRSH_TIMEOUT)
+
+        monkeypatch.setattr(svc.subprocess, "run", timed_out)
+
+        with pytest.raises(subprocess.TimeoutExpired):
+            svc.handle_network_status(_message("nic-down"))
+
+        assert seen["timeout"] == svc.VIRSH_TIMEOUT
+        state = svc.load_state()
+        assert state["nova_compute_stopped"] is True
+        assert state["fencing_completed"] is False
+
+
 class TestQuery:
     def test_query_without_record_reports_nothing(self, svc):
         response = json.loads(svc.handle_query())
@@ -828,6 +873,7 @@ class TestQuery:
 
         assert response["evacuation_recorded"] is True
         assert response["recovery_requested"] is False
+        assert response["awaiting_nic_up"] is False
 
 
 class TestListenerResilience:

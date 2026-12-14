@@ -153,6 +153,7 @@ def shutdown_vms():
     result = subprocess.run(
         ["virsh", "list", "--name"],
         check=True,
+        timeout=VIRSH_TIMEOUT,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -676,7 +677,12 @@ def handle_nic_down() -> str:
         _cancel_pending_recovery()
         generation = _outage_generation
         existing = load_state()
-        nova_was_active = nova_compute_active()
+        try:
+            nova_was_active = nova_compute_active()
+        except Exception as e:
+            # Never let a status probe block fencing; assume we stopped it so recovery restarts it.
+            logging.error(f"Could not query nova-compute state: {e}")
+            nova_was_active = True
         if existing is not None:
             # A redelivery for this outage, or a new outage while the old record
             # still exists (recovery was deferred, failed, or cancelled). Keep the
