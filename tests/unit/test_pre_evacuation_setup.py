@@ -530,6 +530,49 @@ class TestRecoveryOnce:
         assert state["fencing_completed"] is False
 
 
+class TestDuplicateNicUp:
+    def test_repeat_nic_up_keeps_the_retry_count(self, svc, monkeypatch):
+        """A nic-up repeated while recovery is pending must not buy more retries."""
+        starter = MagicMock()
+        monkeypatch.setattr(svc, "_start_recovery_worker", starter)
+        svc.save_state(
+            {
+                "outage_generation": 0,
+                "nova_compute_stopped": True,
+                "fencing_completed": True,
+                "recovery_requested": True,
+                "recovery_status": "retry_scheduled",
+                "recovery_cycles": 2,
+            }
+        )
+
+        response = json.loads(svc.handle_network_status(_message("nic-up")))
+
+        assert response["status"] == "success"
+        assert svc.load_state()["recovery_cycles"] == 2
+        assert svc.load_state()["recovery_status"] == "retry_scheduled"
+        starter.assert_not_called()
+
+    def test_first_nic_up_still_resets_the_retry_count(self, svc, monkeypatch):
+        """A new request after a nic-down starts from a clean retry count."""
+        starter = MagicMock()
+        monkeypatch.setattr(svc, "_start_recovery_worker", starter)
+        svc.save_state(
+            {
+                "outage_generation": 0,
+                "nova_compute_stopped": True,
+                "fencing_completed": True,
+                "recovery_requested": False,
+                "recovery_cycles": 3,
+            }
+        )
+
+        svc.handle_network_status(_message("nic-up"))
+
+        assert svc.load_state()["recovery_cycles"] == 0
+        starter.assert_called_once()
+
+
 class TestRecoveryWorkerAndSweeper:
     def test_worker_drains_until_the_state_is_gone(self, svc, monkeypatch):
         _plant(svc, nova_compute_stopped=True, recovery_requested=True)
@@ -728,6 +771,35 @@ class TestQuery:
         assert response["status"] == "success"
         assert response["evacuation_recorded"] is False
 
+    def test_query_awaiting_only_right_after_nic_down(self, svc):
+        """Only a handled nic-down with no nic-up since is reported as awaiting."""
+        awaiting = {
+            "nova_compute_stopped": True,
+            "fencing_completed": True,
+            "recovery_requested": False,
+        }
+        _plant(svc, **awaiting)
+        assert json.loads(svc.handle_query())["awaiting_nic_up"] is True
+
+        for status in ("deferred_maintenance", "failed", "retry_scheduled", "pending"):
+            _plant(svc, **{**awaiting, "recovery_status": status})
+            assert json.loads(svc.handle_query())["awaiting_nic_up"] is False, status
+
+    def test_query_awaiting_follows_the_real_handlers(self, svc, monkeypatch):
+        monkeypatch.setattr(svc, "stop_nova_compute", MagicMock())
+        monkeypatch.setattr(svc, "shutdown_vms", MagicMock())
+        _fake_snap(monkeypatch, svc, {"nova-compute": _service(True)})
+
+        svc.handle_nic_down()
+        assert json.loads(svc.handle_query())["awaiting_nic_up"] is True
+
+        monkeypatch.setattr(svc, "_start_recovery_worker", MagicMock())
+        svc.handle_nic_up()
+        assert json.loads(svc.handle_query())["awaiting_nic_up"] is False
+
+        svc.handle_nic_down()
+        assert json.loads(svc.handle_query())["awaiting_nic_up"] is True
+
     def test_query_reports_the_record(self, svc):
         _plant(
             svc,
@@ -873,8 +945,9 @@ class TestRecoveryCancellation:
         assert svc.load_state() is not None
 
     def test_nic_up_after_cancelled_recovery_recovers_normally(self, svc, monkeypatch):
+        # A newer nic-down cancelled the recovery and cleared its request.
         svc.save_state(
-            {"nova_compute_stopped": True, "fencing_completed": True, "recovery_requested": True}
+            {"nova_compute_stopped": True, "fencing_completed": True, "recovery_requested": False}
         )
         start = MagicMock(return_value=True)
         monkeypatch.setattr(svc, "start_nova_compute", start)

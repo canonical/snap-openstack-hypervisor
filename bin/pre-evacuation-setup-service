@@ -665,6 +665,7 @@ def handle_query() -> str:
         "evacuation_recorded": True,
         "recovery_requested": bool(state.get("recovery_requested")),
         "fencing_completed": bool(state.get("fencing_completed", False)),
+        "awaiting_nic_up": "recovery_status" not in state,
     }
     return json.dumps(payload)
 
@@ -737,6 +738,9 @@ def handle_nic_up() -> str:
         if state is None:
             logging.info("Network is up and no evacuation is recorded, nothing to do")
             return _response("success", "No evacuation recorded, nothing to recover")
+        if state.get("recovery_requested"):
+            logging.info("Recovery already requested, ignoring duplicate nic-up")
+            return _response("success", "Recovery already requested")
         state["recovery_requested"] = True
         state["recovery_status"] = "pending"
         state["recovery_cycles"] = 0
