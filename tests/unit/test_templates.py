@@ -206,3 +206,33 @@ def test_nova_metadata_proxy_preserves_neutron_request_shape():
 
     assert "http-request set-header X-Forwarded-Proto http" in output
     assert "mode http" in output
+
+
+def test_webdav_exposes_instances_dir_read_only():
+    instances = "/var/snap/openstack-hypervisor/common/lib/nova/instances"
+    output = _render(
+        "webdav.conf.j2",
+        server_root="/srv",
+        pid_file="/run/apache2.pid",
+        listen_address="0.0.0.0:10099",
+        listen_port=10099,
+        module=lambda name: f"/modules/mod_{name}.so",
+        mime_types_path="/etc/mime.types",
+        error_log="/log/error.log",
+        access_log="/log/access.log",
+        client_log="/log/ssl_client.log",
+        dav_lock_db="/run/davlock",
+        webdav_root="/var/lib/openstack-hypervisor/var/webdav",
+        nova_instances_dir=instances,
+        certs_hash="hash",
+    )
+
+    assert f'Alias /nova-instances/ "{instances}/"' in output
+    block = output.split(f'<Directory "{instances}">', 1)[1].split("</Directory>", 1)[0]
+    assert "DAV On" in block
+    # Sibling Require lines are ORed together so both must sit inside RequireAll
+    require_all = block.split("<RequireAll>", 1)[1].split("</RequireAll>", 1)[0]
+    assert "Require ssl-verify-client" in require_all
+    assert "Require method GET HEAD OPTIONS PROPFIND" in require_all
+    # The read-only alias should be matched before the catch-all alias
+    assert output.index("Alias /nova-instances/") < output.index('Alias / "')
