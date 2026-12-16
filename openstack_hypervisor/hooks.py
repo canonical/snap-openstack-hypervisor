@@ -2104,6 +2104,7 @@ def _configure_webdav_apache(snap: Snap, context: dict) -> None:
         "client_log": str(client_log),
         "dav_lock_db": str(dav_lock_db),
         "webdav_root": str(webdav_root_fs),
+        "nova_instances_dir": str(snap.paths.common / "lib/nova/instances"),
         "certs_hash": certs_hash.hexdigest(),
     }
 

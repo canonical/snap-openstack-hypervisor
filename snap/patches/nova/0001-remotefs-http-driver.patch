@@ -52,15 +52,95 @@ index 8ddcaa1fcc..8096c77903 100644
  
  LOG = logging.getLogger(__name__)
  
+diff --git a/nova/tests/unit/virt/libvirt/volume/test_remotefs_http.py b/nova/tests/unit/virt/libvirt/volume/test_remotefs_http.py
+new file mode 100644
+index 0000000000..7cec1568d6
+--- /dev/null
++++ b/nova/tests/unit/virt/libvirt/volume/test_remotefs_http.py
+@@ -0,0 +1,73 @@
++import os
++from unittest import mock
++
++import fixtures
++
++from nova import test
++from nova.virt.libvirt.volume import remotefs_http
++
++INST = '/var/snap/openstack-hypervisor/common/lib/nova/instances'
++
++
++class HttpDriverCopyFileTestCase(test.NoDBTestCase):
++
++    def setUp(self):
++        super().setUp()
++        self.flags(instances_path=INST)
++        self.driver = remotefs_http.HttpDriver()
++        self.client = mock.Mock()
++        self.useFixture(fixtures.MockPatch(
++            'nova.virt.libvirt.volume.remotefs_http._new_client',
++            return_value=self.client))
++        self.tmpdir = self.useFixture(fixtures.TempDir()).path
++
++    def test_pull_url_path(self):
++        self.assertEqual(
++            '/nova-instances/uuid/disk.config',
++            remotefs_http._pull_url_path(INST + '/uuid/disk.config'))
++
++    def test_pull_url_path_outside_instances_path(self):
++        for path in ('/etc/passwd', INST + '/../../../../etc/passwd',
++                     INST + 'X/uuid/disk.config'):
++            self.assertRaises(
++                ValueError, remotefs_http._pull_url_path, path)
++
++    def test_copy_file_pull_into_directory(self):
++        def fake_download(url, local):
++            with open(local, 'w') as f:
++                f.write('data')
++        self.client.download_file.side_effect = fake_download
++
++        self.driver.copy_file(
++            'src-host:%s/uuid/disk.config' % INST, self.tmpdir)
++
++        self.client.download_file.assert_called_once_with(
++            '/nova-instances/uuid/disk.config', mock.ANY)
++        self.assertEqual(['disk.config'], os.listdir(self.tmpdir))
++        with open(os.path.join(self.tmpdir, 'disk.config')) as f:
++            self.assertEqual('data', f.read())
++
++    def test_copy_file_pull_failure_cleans_up(self):
++        self.client.download_file.side_effect = IOError('boom')
++        self.assertRaises(
++            IOError, self.driver.copy_file,
++            'src-host:%s/uuid/disk.config' % INST, self.tmpdir)
++        self.assertEqual([], os.listdir(self.tmpdir))
++
++    def test_copy_file_pull_outside_instances_path_touches_nothing(self):
++        self.assertRaises(
++            ValueError, self.driver.copy_file,
++            'src-host:/etc/passwd', self.tmpdir)
++        self.client.download_file.assert_not_called()
++        self.assertEqual([], os.listdir(self.tmpdir))
++
++    @mock.patch.object(remotefs_http.HttpDriver, '_upload_file')
++    def test_copy_file_push(self, mock_upload):
++        self.driver.copy_file('/local/disk', 'dst-host:/remote/disk')
++        mock_upload.assert_called_once_with(
++            '/local/disk', 'dst-host:/remote/disk')
++
++    def test_copy_file_both_local_or_both_remote(self):
++        self.assertRaises(ValueError, self.driver.copy_file, '/a', '/b')
++        self.assertRaises(
++            ValueError, self.driver.copy_file, 'h1:/a', 'h2:/b')
 diff --git a/nova/virt/libvirt/volume/remotefs_http.py b/nova/virt/libvirt/volume/remotefs_http.py
 new file mode 100644
-index 0000000000..0c1126646f
+index 0000000000..8bfc893a4d
 --- /dev/null
 +++ b/nova/virt/libvirt/volume/remotefs_http.py
-@@ -0,0 +1,156 @@
+@@ -0,0 +1,237 @@
 +import os
 +import ssl
 +import tempfile
++import uuid
 +from typing import Tuple
 +import posixpath
 +from oslo_log import log as logging
@@ -93,6 +173,35 @@ index 0000000000..0c1126646f
 +    if not path.startswith("/"):
 +        raise ValueError(f"Destination path must be absolute, got: {path}")
 +    return host, path
++
++
++def _is_remote(path: str) -> bool:
++    """Return True if path is in the remote "<host>:<path>" form.
++
++    Local paths handed to copy_file() by nova are always absolute, so
++    anything starting with "/" is local. This mirrors how scp/rsync
++    identify the remote side.
++    """
++    return bool(path) and not path.startswith("/") and ":" in path
++
++
++# Read-only URL prefix under which the WebDAV server exposes the live
++# instances directory (see webdav.conf.j2). Uploads keep using the staging
++# root, which is writable by the WebDAV daemon.
++PULL_URL_PREFIX = "/nova-instances/"
++
++
++def _pull_url_path(path: str) -> str:
++    """Map a path under CONF.instances_path to its read-only download URL."""
++    base = CONF.instances_path.rstrip("/") + "/"
++    norm = posixpath.normpath(path)
++    if not norm.startswith(base):
++        # Only the instances directory is exported for pulls, falling back to
++        # the upload staging root could silently return a stale copy.
++        raise ValueError(
++            f"Cannot pull {path}: not under instances_path "
++            f"{CONF.instances_path}")
++    return PULL_URL_PREFIX + norm[len(base):]
 +
 +
 +def _ensure_trailing_slash(path: str) -> str:
@@ -203,7 +312,58 @@ index 0000000000..0c1126646f
 +        client.remove(webdav_path)
 +
 +    def copy_file(self, src, dst, on_execute=None, on_completion=None, compression=True):
-+        # compression ignored: WebDAV handles full-stream PUTs natively
++        # compression ignored: WebDAV handles full-stream transfers natively.
++        #
++        # Like ssh/rsync drivers either side may be remote:
++        #  * push: src local, dst "host:/path" (resize/cold migration,
++        #    libvirt_utils.copy_image(..., host=dest))
++        #  * pull: src "host:/path", dst local (pre_live_migration copying
++        #    disk.config from the source, copy_image(..., receive=True))
++        src_remote = _is_remote(src)
++        dst_remote = _is_remote(dst)
++        if src_remote and dst_remote:
++            raise ValueError(
++                f"Remote-to-remote copy is not supported: {src} -> {dst}")
++        if src_remote:
++            return self._download_file(src, dst)
++        if not dst_remote:
++            raise ValueError(
++                "Invalid remote path format, expected 'host:/abs/path' for "
++                f"either source or destination, got: {src} -> {dst}")
++        return self._upload_file(src, dst)
++
++    def _download_file(self, src, dst):
++        LOG.debug("[webdav] download %s to %s", src, dst)
++        host, src_path = _parse_remote_dst(src)
++        url_path = _pull_url_path(src_path)
++        client = _new_client(host)
++
++        # scp/rsync semantics: if dst is an existing directory, copy into it
++        # (pre_live_migration passes the instance directory as dst).
++        if os.path.isdir(dst):
++            dst = os.path.join(dst, posixpath.basename(src_path.rstrip("/")))
++
++        # Download to a temp file in the same directory and rename, so a
++        # failed/partial transfer doesn't leave a truncated file in place.
++        dst_dir = os.path.dirname(dst) or "."
++        # Created with 0666 so the umask yields the same mode scp/rsync
++        # would give. Avoids toggling the process-wide umask from a
++        # multi-threaded service.
++        tmp_path = os.path.join(
++            dst_dir, f".webdav-{uuid.uuid4().hex}.part")
++        os.close(os.open(
++            tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666))
++        try:
++            client.download_file(url_path, tmp_path)
++            os.replace(tmp_path, dst)
++        except Exception:
++            try:
++                os.unlink(tmp_path)
++            except OSError:
++                pass
++            raise
++
++    def _upload_file(self, src, dst):
 +        LOG.debug("[webdav] upload %s to %s", src, dst)
 +
 +        host, dst_path = _parse_remote_dst(dst)

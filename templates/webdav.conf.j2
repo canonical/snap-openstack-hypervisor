@@ -48,6 +48,24 @@ DavLockDB "{{ dav_lock_db }}"
     RequestReadTimeout body=0
 
     DocumentRoot "{{ webdav_root }}"
+    # Read-only view of the live Nova instances directory. Nova pulls files
+    # (e.g. config drive during live migration) from the source host
+    # through this prefix. Uploads keep going to the writable webdav_root
+    # below.
+    Alias /nova-instances/ "{{ nova_instances_dir }}/"
+    <Directory "{{ nova_instances_dir }}">
+        # DAV is required: the client issues PROPFIND before GET.
+        DAV On
+        DirectorySlash Off
+        Options FollowSymLinks
+        AllowOverride None
+        # Sibling Require lines are OR'ed (implicit RequireAny), so a
+        # "Require all denied" in <LimitExcept> would not block writes.
+        <RequireAll>
+            Require ssl-verify-client
+            Require method GET HEAD OPTIONS PROPFIND
+        </RequireAll>
+    </Directory>
     # Allow clients to use absolute paths rooted at SNAP_COMMON,
     # such as "/var/snap/openstack-hypervisor/common/lib/...".
     # The Nova client can therefore operate purely with absolute
